@@ -1,0 +1,5 @@
+rapidocr==3.10.1
+onnxruntime-gpu==1.26.0
+pypdfium2==5.15.2
+numpy==2.5.5
+pillow==13.0.0
