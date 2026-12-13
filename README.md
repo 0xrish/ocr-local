@@ -1,11 +1,12 @@
 # PDF & Image OCR (RapidOCR)
 
-Lightweight CLI tool to extract text from PDFs and images using [RapidOCR](https://github.com/RapidAI/RapidOCR) and [pypdfium2](https://github.com/pypdfium2-team/pypdfium2), saving the extracted text to a `.txt` file.
+Lightweight CLI tool to extract layout-aligned Markdown (`.md`) or raw text from PDFs and images using [RapidOCR](https://github.com/RapidAI/RapidOCR) and [pypdfium2](https://github.com/pypdfium2-team/pypdfium2).
 
 ## Features
 
-- Extracts text from multi-page PDFs and image files (`.png`, `.jpg`, etc.).
-- Saves output to `<input>.txt` (UTF-8) or a custom path via `-o`.
+- Reconstructs visual 2D column/table alignment from OCR bounding boxes into `.md` (`<input>.md`, UTF-8).
+- Supports multi-page PDFs and image files (`.png`, `.jpg`, etc.).
+- Optional `--raw` flag to output plain unaligned `.txt`.
 - Defaults to CPU inference for broad compatibility and low memory usage, with optional `--cuda` acceleration.
 
 ## Setup
@@ -22,7 +23,7 @@ pip install -r requirements.txt
 
 ## Usage
 
-Run on the included sample (`example.pdf` → `example.txt`):
+Run on the included default (`example.pdf` → `example.md`):
 
 ```powershell
 .\venv\Scripts\python.exe main.py
@@ -39,8 +40,9 @@ Run on any PDF or image:
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `input` | `example.pdf` | Path to the input PDF or image file |
-| `-o`, `--output` | `<input>.txt` | Custom output `.txt` file path |
+| `-o`, `--output` | `<input>.md` (or `.txt` with `--raw`) | Custom output file path |
 | `--scale` | `2.0` | PDF rendering scale factor |
+| `--raw` | `False` | Output plain unaligned `.txt` instead of layout-aligned `.md` |
 | `--cuda` | `False` | Enable CUDA execution provider (`onnxruntime-gpu`) |
 
 > **GPU Note:** Older 4 GB GPUs (e.g., GTX 1050) may hit `ptxas fatal : Memory allocation failure` / `bad allocation` with `--cuda` on dense pages. Omit `--cuda` to run reliably on CPU.

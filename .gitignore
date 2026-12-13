@@ -13,4 +13,6 @@ HunyuanOCR/
 # Generated OCR outputs & PDFs
 *.txt
 !requirements.txt
+*.md
+!README.md
 *.pdf
