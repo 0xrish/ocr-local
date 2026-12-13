@@ -89,13 +89,16 @@ Output plain, unaligned text (`.txt`) instead of layout-aligned Markdown:
 | :--- | :--- | :--- |
 | `input` | `example.pdf` | Path to the input PDF or image file |
 | `-o`, `--output` | `<input>` | Base output path (writes `.md`/`.txt`, `.json`, and `.html`) |
-| `--scale` | `2.0` | PDF rendering scale factor (higher = sharper text, slower) |
+| `--scale` | `2.0` | Primary PDF rendering scale factor |
+| `--dual-scale` | `3.0` | Secondary PDF scale for dual-pass accuracy verification |
+| `--no-dual` | `False` | Disable dual-pass verification (single pass per page) |
+| `-w`, `--workers` | `auto` (up to 4) | Number of concurrent worker processes |
 | `--raw` | `False` | Output plain unaligned `.txt` instead of layout-aligned `.md` |
-| `--cuda` | `False` | Enable CUDA execution provider (`onnxruntime-gpu`) |
+| `--cuda` | `False` | Enable CUDA execution provider (forces 1 worker) |
 
 ## How It Works
 
-1. **PDF Rendering:** `.pdf` inputs are rendered page-by-page to images in memory using `pypdfium2` at the configured `--scale` (default `2.0`). Image inputs are passed directly.
+1. **Multi-Process Page Division & Dual-Pass OCR:** Pages are divided across worker processes (`ProcessPoolExecutor`). By default, each page is rendered and OCR'd at two scales (`--scale 2.0` and `--dual-scale 3.0`) concurrently, and the higher-confidence / higher-yield pass is selected per page.
 2. **OCR:** `RapidOCR` runs text detection, direction classification, and recognition using ONNX Runtime (`PP-OCRv6` / `ch_ppocr_mobile_v2.0` models, downloaded automatically on first run).
 3. **Outputs:**
    - **`.md`**: `format_spatial_layout()` clusters bounding boxes into visual rows by vertical center, estimates character column offsets from median character width, and writes fenced ```` ```text ```` blocks (with `## Page N` headers for multi-page PDFs) so Markdown viewers do not collapse whitespace.

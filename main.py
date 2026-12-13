@@ -3,7 +3,9 @@
 import argparse
 import html
 import json
+import os
 import statistics
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,16 @@ import onnxruntime as ort
 import pypdfium2 as pdfium
 from PIL import Image
 from rapidocr import RapidOCR
+
+_WORKER_OCR: RapidOCR | None = None
+
+
+def _init_worker(use_cuda: bool) -> None:
+    """Initialize one RapidOCR engine per worker process."""
+    global _WORKER_OCR
+    if use_cuda:
+        ort.preload_dlls()
+    _WORKER_OCR = RapidOCR(params={"EngineConfig.onnxruntime.use_cuda": use_cuda})
 
 
 def extract_items(
@@ -168,7 +180,9 @@ def build_html_document(pages: list[dict[str, Any]], title: str) -> str:
 """
 
 
-def process_image(ocr: RapidOCR, img_array: np.ndarray, page_num: int) -> dict[str, Any]:
+def process_image(
+    ocr: RapidOCR, img_array: np.ndarray, page_num: int, scale: float
+) -> dict[str, Any]:
     """Run RapidOCR on a single image array and return structured page data."""
     height, width = img_array.shape[:2]
     result = ocr(img_array)
@@ -179,32 +193,126 @@ def process_image(ocr: RapidOCR, img_array: np.ndarray, page_num: int) -> dict[s
         {"text": item["text"], "score": item["score"], "bbox": item["bbox"]}
         for item in items
     ]
+    scores = [b["score"] for b in blocks if b["score"] is not None]
+    avg_score = round(sum(scores) / len(scores), 4) if scores else 0.0
     return {
         "page": page_num,
+        "scale": scale,
         "width": int(width),
         "height": int(height),
+        "avg_score": avg_score,
         "layout_text": layout_text,
         "raw_text": raw_text,
         "blocks": blocks,
     }
 
 
-def run_ocr_pages(ocr: RapidOCR, input_path: Path, scale: float) -> list[dict[str, Any]]:
-    """Run OCR across all pages of a PDF or a single image file."""
-    if input_path.suffix.lower() == ".pdf":
-        pdf = pdfium.PdfDocument(str(input_path))
-        pages: list[dict[str, Any]] = []
-        try:
-            for page_index in range(len(pdf)):
-                pil_image = pdf[page_index].render(scale=scale).to_pil()
-                pages.append(process_image(ocr, np.array(pil_image), page_index + 1))
-        finally:
-            pdf.close()
-        return pages
+def _ocr_pdf_task(task: tuple[str, int, float]) -> dict[str, Any]:
+    """Worker task: render a single PDF page at the given scale and run OCR."""
+    if _WORKER_OCR is None:
+        raise RuntimeError("Worker OCR engine is not initialized.")
+    pdf_path_str, page_index, scale = task
+    pdf = pdfium.PdfDocument(pdf_path_str)
+    try:
+        pil_image = pdf[page_index].render(scale=scale).to_pil()
+        return process_image(_WORKER_OCR, np.array(pil_image), page_index + 1, scale)
+    finally:
+        pdf.close()
 
-    with Image.open(input_path) as pil_image:
+
+def _ocr_image_task(task: tuple[str, float]) -> dict[str, Any]:
+    """Worker task: load an image, optionally upscale, and run OCR."""
+    if _WORKER_OCR is None:
+        raise RuntimeError("Worker OCR engine is not initialized.")
+    image_path_str, factor = task
+    with Image.open(image_path_str) as pil_image:
         rgb_image = pil_image.convert("RGB")
-        return [process_image(ocr, np.array(rgb_image), 1)]
+        if factor != 1.0:
+            new_size = (
+                max(1, round(rgb_image.width * factor)),
+                max(1, round(rgb_image.height * factor)),
+            )
+            rgb_image = rgb_image.resize(new_size, Image.Resampling.LANCZOS)
+        return process_image(_WORKER_OCR, np.array(rgb_image), 1, factor)
+
+
+def _page_quality_key(page: dict[str, Any]) -> tuple[float, float]:
+    """Score a page pass by average confidence, then confidence-weighted char count."""
+    weighted_chars = sum(
+        len(b["text"]) * (b["score"] or 0.0) for b in page["blocks"]
+    )
+    return (round(page["avg_score"], 3), weighted_chars)
+
+
+def select_best_page_pass(pass_a: dict[str, Any], pass_b: dict[str, Any]) -> dict[str, Any]:
+    """Pick the higher-accuracy pass between two dual-run candidates."""
+    winner = pass_a if _page_quality_key(pass_a) >= _page_quality_key(pass_b) else pass_b
+    selected = dict(winner)
+    selected["dual_pass"] = {
+        "pass_a": {"scale": pass_a["scale"], "avg_score": pass_a["avg_score"], "blocks": len(pass_a["blocks"])},
+        "pass_b": {"scale": pass_b["scale"], "avg_score": pass_b["avg_score"], "blocks": len(pass_b["blocks"])},
+        "selected_scale": winner["scale"],
+    }
+    return selected
+
+
+def run_ocr_pages(
+    input_path: Path,
+    scale: float,
+    dual_scale: float,
+    dual: bool,
+    workers: int | None,
+    use_cuda: bool,
+) -> list[dict[str, Any]]:
+    """Run single- or dual-pass OCR concurrently across multiple worker processes."""
+    is_pdf = input_path.suffix.lower() == ".pdf"
+    if is_pdf:
+        pdf = pdfium.PdfDocument(str(input_path))
+        page_count = len(pdf)
+        pdf.close()
+        scales = [scale, dual_scale] if dual and dual_scale != scale else [scale]
+        tasks = [
+            (str(input_path), page_idx, s)
+            for page_idx in range(page_count)
+            for s in scales
+        ]
+        worker_fn = _ocr_pdf_task
+    else:
+        page_count = 1
+        factors = [1.0, 1.5] if dual else [1.0]
+        tasks = [(str(input_path), f) for f in factors]
+        worker_fn = _ocr_image_task
+
+    if use_cuda:
+        max_workers = 1
+    elif workers is not None:
+        max_workers = max(1, min(workers, len(tasks)))
+    else:
+        max_workers = max(1, min(os.cpu_count() or 2, len(tasks), 4))
+
+    if max_workers == 1:
+        _init_worker(use_cuda)
+        results = [worker_fn(t) for t in tasks]
+    else:
+        with ProcessPoolExecutor(
+            max_workers=max_workers,
+            initializer=_init_worker,
+            initargs=(use_cuda,),
+        ) as executor:
+            results = list(executor.map(worker_fn, tasks))
+
+    by_page: dict[int, list[dict[str, Any]]] = {}
+    for page_res in results:
+        by_page.setdefault(page_res["page"], []).append(page_res)
+
+    final_pages: list[dict[str, Any]] = []
+    for page_num in range(1, page_count + 1):
+        candidates = by_page[page_num]
+        if len(candidates) == 2:
+            final_pages.append(select_best_page_pass(candidates[0], candidates[1]))
+        else:
+            final_pages.append(candidates[0])
+    return final_pages
 
 
 def format_markdown(pages: list[dict[str, Any]], raw: bool) -> str:
@@ -244,7 +352,25 @@ def parse_args() -> argparse.Namespace:
         "--scale",
         type=float,
         default=2.0,
-        help="PDF render scale factor (default: 2.0).",
+        help="Primary PDF render scale factor (default: 2.0).",
+    )
+    parser.add_argument(
+        "--dual-scale",
+        type=float,
+        default=3.0,
+        help="Secondary PDF render scale for dual-pass accuracy check (default: 3.0).",
+    )
+    parser.add_argument(
+        "--no-dual",
+        action="store_true",
+        help="Disable dual-pass verification and run a single pass per page.",
+    )
+    parser.add_argument(
+        "-w",
+        "--workers",
+        type=int,
+        default=None,
+        help="Number of worker processes (default: auto, up to 4 CPU cores).",
     )
     parser.add_argument(
         "--raw",
@@ -254,7 +380,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cuda",
         action="store_true",
-        help="Enable CUDA execution provider (requires onnxruntime-gpu + CUDA libs).",
+        help="Enable CUDA execution provider (forces 1 worker to avoid GPU OOM).",
     )
     return parser.parse_args()
 
@@ -265,11 +391,14 @@ def main() -> None:
     if not input_path.is_file():
         raise SystemExit(f"File not found: {input_path.resolve()}")
 
-    if args.cuda:
-        ort.preload_dlls()
-    ocr = RapidOCR(params={"EngineConfig.onnxruntime.use_cuda": args.cuda})
-
-    pages = run_ocr_pages(ocr, input_path, scale=args.scale)
+    pages = run_ocr_pages(
+        input_path=input_path,
+        scale=args.scale,
+        dual_scale=args.dual_scale,
+        dual=not args.no_dual,
+        workers=args.workers,
+        use_cuda=args.cuda,
+    )
     base_path = Path(args.output) if args.output else input_path
 
     text_ext = ".txt" if args.raw else ".md"
