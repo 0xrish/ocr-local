@@ -1,6 +1,10 @@
 # ocr-local
 
-Offline CLI tool that extracts text from PDFs and images using [RapidOCR](https://github.com/RapidAI/RapidOCR) and [pypdfium2](https://github.com/pypdfium2-team/pypdfium2), reconstructing the original 2D column and table alignment into Markdown (`.md`) or plain text (`.txt`).
+Offline CLI tool that extracts text from PDFs and images using [RapidOCR](https://github.com/RapidAI/RapidOCR) and [pypdfium2](https://github.com/pypdfium2-team/pypdfium2), generating:
+
+- **Layout-aligned Markdown (`.md`)** (or plain `.txt` with `--raw`)
+- **Structured JSON (`.json`)** with page dimensions, text, confidence scores, and bounding boxes
+- **Visual HTML (`.html`)** reproducing the exact pixel positions of the original PDF/image
 
 ## Why This Exists
 
@@ -49,7 +53,7 @@ pip install -r requirements.txt
 
 ## Usage
 
-Run on a PDF (creates `<filename>.md` next to the input file):
+Run on a PDF (creates `<filename>.md`, `<filename>.json`, and `<filename>.html` next to the input file):
 
 ```powershell
 .\venv\Scripts\python.exe main.py path\to\document.pdf
@@ -84,7 +88,7 @@ Output plain, unaligned text (`.txt`) instead of layout-aligned Markdown:
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `input` | `example.pdf` | Path to the input PDF or image file |
-| `-o`, `--output` | `<input>.md` (or `<input>.txt` with `--raw`) | Custom output file path |
+| `-o`, `--output` | `<input>` | Base output path (writes `.md`/`.txt`, `.json`, and `.html`) |
 | `--scale` | `2.0` | PDF rendering scale factor (higher = sharper text, slower) |
 | `--raw` | `False` | Output plain unaligned `.txt` instead of layout-aligned `.md` |
 | `--cuda` | `False` | Enable CUDA execution provider (`onnxruntime-gpu`) |
@@ -93,7 +97,10 @@ Output plain, unaligned text (`.txt`) instead of layout-aligned Markdown:
 
 1. **PDF Rendering:** `.pdf` inputs are rendered page-by-page to images in memory using `pypdfium2` at the configured `--scale` (default `2.0`). Image inputs are passed directly.
 2. **OCR:** `RapidOCR` runs text detection, direction classification, and recognition using ONNX Runtime (`PP-OCRv6` / `ch_ppocr_mobile_v2.0` models, downloaded automatically on first run).
-3. **2D Layout Alignment:** `format_spatial_layout()` clusters bounding boxes into visual rows by vertical center, estimates character column offsets from median character width, and outputs fenced ```` ```text ```` blocks in `.md` (with `## Page N` headers for multi-page PDFs) so Markdown viewers do not collapse whitespace.
+3. **Outputs:**
+   - **`.md`**: `format_spatial_layout()` clusters bounding boxes into visual rows by vertical center, estimates character column offsets from median character width, and writes fenced ```` ```text ```` blocks (with `## Page N` headers for multi-page PDFs) so Markdown viewers do not collapse whitespace.
+   - **`.json`**: Writes page metadata (`width`, `height`, `layout_text`, `raw_text`) and every detected block (`text`, `score`, `bbox`).
+   - **`.html`**: Renders a standalone HTML page per input page using exact pixel coordinates (`left`, `top`, `width`, `height`, `font-size`) so the layout matches the original PNG/PDF in any browser.
 
 ## Troubleshooting
 

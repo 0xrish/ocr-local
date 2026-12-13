@@ -15,4 +15,6 @@ HunyuanOCR/
 !requirements.txt
 *.md
 !README.md
+*.json
+*.html
 *.pdf
