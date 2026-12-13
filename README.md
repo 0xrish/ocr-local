@@ -1,48 +1,101 @@
-# PDF & Image OCR (RapidOCR)
+# ocr-local
 
-Lightweight CLI tool to extract layout-aligned Markdown (`.md`) or raw text from PDFs and images using [RapidOCR](https://github.com/RapidAI/RapidOCR) and [pypdfium2](https://github.com/pypdfium2-team/pypdfium2).
+Offline CLI tool that extracts text from PDFs and images using [RapidOCR](https://github.com/RapidAI/RapidOCR) and [pypdfium2](https://github.com/pypdfium2-team/pypdfium2), reconstructing the original 2D column and table alignment into Markdown (`.md`) or plain text (`.txt`).
 
-## Features
+## Why This Exists
 
-- Reconstructs visual 2D column/table alignment from OCR bounding boxes into `.md` (`<input>.md`, UTF-8).
-- Supports multi-page PDFs and image files (`.png`, `.jpg`, etc.).
-- Optional `--raw` flag to output plain unaligned `.txt`.
-- Defaults to CPU inference for broad compatibility and low memory usage, with optional `--cuda` acceleration.
+Standard OCR tools dump each detected text box on a new line, breaking multi-column headers, key-value pairs, and tables. `ocr-local` uses the bounding-box coordinates from `RapidOCR` to group text into visual rows and preserve horizontal spacing inside fenced Markdown blocks—so invoices, forms, and legal documents stay readable and aligned.
+
+## Project Structure
+
+```text
+ocr-local/
+├── main.py             # CLI entrypoint, PDF rendering, and 2D layout formatter
+├── requirements.txt    # Pinned Python dependencies
+├── .gitignore          # Excludes venv/, caches, PDFs, and generated .txt/.md outputs
+└── README.md           # Project documentation
+```
+
+## Prerequisites
+
+- Python 3.10+ (tested on Python 3.14)
+- Optional: NVIDIA GPU with CUDA 12 libraries if using `--cuda`
 
 ## Setup
 
-Create and activate a virtual environment, then install dependencies:
+Clone the repository, create a virtual environment, and install dependencies:
+
+### Windows (PowerShell)
 
 ```powershell
+git clone https://github.com/0xrish/ocr-local.git
+cd ocr-local
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
 
-> **Note:** If your machine does not have an NVIDIA GPU, you can replace `onnxruntime-gpu` in `requirements.txt` with `onnxruntime`.
+### Linux / macOS
+
+```bash
+git clone https://github.com/0xrish/ocr-local.git
+cd ocr-local
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+```
+
+> **CPU-only machines:** If you do not have an NVIDIA GPU (or want a smaller install), replace `onnxruntime-gpu==1.26.0` in `requirements.txt` with `onnxruntime`.
 
 ## Usage
 
-Run on the included default (`example.pdf` → `example.md`):
-
-```powershell
-.\venv\Scripts\python.exe main.py
-```
-
-Run on any PDF or image:
+Run on a PDF (creates `<filename>.md` next to the input file):
 
 ```powershell
 .\venv\Scripts\python.exe main.py path\to\document.pdf
 ```
 
-### Options
+Run on an image (`.png`, `.jpg`, etc.):
+
+```powershell
+.\venv\Scripts\python.exe main.py path\to\page.png
+```
+
+Save output to a custom path:
+
+```powershell
+.\venv\Scripts\python.exe main.py document.pdf -o output\result.md
+```
+
+Increase PDF render resolution for small or blurry text:
+
+```powershell
+.\venv\Scripts\python.exe main.py document.pdf --scale 3.0
+```
+
+Output plain, unaligned text (`.txt`) instead of layout-aligned Markdown:
+
+```powershell
+.\venv\Scripts\python.exe main.py document.pdf --raw
+```
+
+## CLI Options
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `input` | `example.pdf` | Path to the input PDF or image file |
-| `-o`, `--output` | `<input>.md` (or `.txt` with `--raw`) | Custom output file path |
-| `--scale` | `2.0` | PDF rendering scale factor |
+| `-o`, `--output` | `<input>.md` (or `<input>.txt` with `--raw`) | Custom output file path |
+| `--scale` | `2.0` | PDF rendering scale factor (higher = sharper text, slower) |
 | `--raw` | `False` | Output plain unaligned `.txt` instead of layout-aligned `.md` |
 | `--cuda` | `False` | Enable CUDA execution provider (`onnxruntime-gpu`) |
 
-> **GPU Note:** Older 4 GB GPUs (e.g., GTX 1050) may hit `ptxas fatal : Memory allocation failure` / `bad allocation` with `--cuda` on dense pages. Omit `--cuda` to run reliably on CPU.
+## How It Works
+
+1. **PDF Rendering:** `.pdf` inputs are rendered page-by-page to images in memory using `pypdfium2` at the configured `--scale` (default `2.0`). Image inputs are passed directly.
+2. **OCR:** `RapidOCR` runs text detection, direction classification, and recognition using ONNX Runtime (`PP-OCRv6` / `ch_ppocr_mobile_v2.0` models, downloaded automatically on first run).
+3. **2D Layout Alignment:** `format_spatial_layout()` clusters bounding boxes into visual rows by vertical center, estimates character column offsets from median character width, and outputs fenced ```` ```text ```` blocks in `.md` (with `## Page N` headers for multi-page PDFs) so Markdown viewers do not collapse whitespace.
+
+## Troubleshooting
+
+- **First run is slower / needs internet once:** `RapidOCR` downloads its `.onnx` model files into `venv` on the first run; subsequent runs are fully offline.
+- **CUDA `ptxas fatal : Memory allocation failure` or `bad allocation`:** Older or 4 GB VRAM GPUs (e.g., GTX 1050) can run out of memory during CUDA PTX JIT compilation or batch recognition on dense pages. Omit `--cuda` to run reliably on CPU.
