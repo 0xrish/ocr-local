@@ -5,9 +5,10 @@ import html
 import json
 import os
 import statistics
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 import numpy as np
 import onnxruntime as ort
@@ -18,12 +19,19 @@ from rapidocr import RapidOCR
 _WORKER_OCR: RapidOCR | None = None
 
 
-def _init_worker(use_cuda: bool) -> None:
+def _init_worker(use_cuda: bool, threads_per_worker: int) -> None:
     """Initialize one RapidOCR engine per worker process."""
     global _WORKER_OCR
+    os.environ["OMP_NUM_THREADS"] = str(threads_per_worker)
     if use_cuda:
         ort.preload_dlls()
-    _WORKER_OCR = RapidOCR(params={"EngineConfig.onnxruntime.use_cuda": use_cuda})
+    _WORKER_OCR = RapidOCR(
+        params={
+            "EngineConfig.onnxruntime.use_cuda": use_cuda,
+            "EngineConfig.onnxruntime.intra_op_num_threads": threads_per_worker,
+            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+        }
+    )
 
 
 def extract_items(
@@ -256,6 +264,33 @@ def select_best_page_pass(pass_a: dict[str, Any], pass_b: dict[str, Any]) -> dic
     return selected
 
 
+def write_outputs(
+    pages: list[dict[str, Any]],
+    input_path: Path,
+    base_path: Path,
+    raw: bool,
+) -> tuple[Path, Path, Path]:
+    """Write .md/.txt, .json, and .html outputs for all completed pages so far."""
+    ordered_pages = sorted(pages, key=lambda p: p["page"])
+    text_ext = ".txt" if raw else ".md"
+    text_path = base_path.with_suffix(text_ext)
+    json_path = base_path.with_suffix(".json")
+    html_path = base_path.with_suffix(".html")
+
+    text_output = format_markdown(ordered_pages, raw=raw)
+    json_payload = {
+        "source": input_path.name,
+        "page_count": len(ordered_pages),
+        "pages": ordered_pages,
+    }
+    html_output = build_html_document(ordered_pages, title=input_path.name)
+
+    text_path.write_text(text_output, encoding="utf-8")
+    json_path.write_text(json.dumps(json_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    html_path.write_text(html_output, encoding="utf-8")
+    return text_path, json_path, html_path
+
+
 def run_ocr_pages(
     input_path: Path,
     scale: float,
@@ -263,6 +298,7 @@ def run_ocr_pages(
     dual: bool,
     workers: int | None,
     use_cuda: bool,
+    on_page_done: Any = None,
 ) -> list[dict[str, Any]]:
     """Run single- or dual-pass OCR concurrently across multiple worker processes."""
     is_pdf = input_path.suffix.lower() == ".pdf"
@@ -276,43 +312,63 @@ def run_ocr_pages(
             for page_idx in range(page_count)
             for s in scales
         ]
+        expected_per_page = len(scales)
         worker_fn = _ocr_pdf_task
     else:
         page_count = 1
         factors = [1.0, 1.5] if dual else [1.0]
         tasks = [(str(input_path), f) for f in factors]
+        expected_per_page = len(factors)
         worker_fn = _ocr_image_task
 
+    cpu_cores = os.cpu_count() or 4
     if use_cuda:
         max_workers = 1
     elif workers is not None:
         max_workers = max(1, min(workers, len(tasks)))
     else:
-        max_workers = max(1, min(os.cpu_count() or 2, len(tasks), 4))
+        max_workers = max(1, min(cpu_cores, len(tasks), 4))
+
+    threads_per_worker = max(1, cpu_cores // max_workers)
+    total_tasks = len(tasks)
+    print(f"Processing {page_count} page(s) ({total_tasks} task(s)) with {max_workers} worker(s)...", flush=True)
+
+    by_page: dict[int, list[dict[str, Any]]] = {}
+    completed_pages: dict[int, dict[str, Any]] = {}
+
+    def handle_result(idx: int, res: dict[str, Any]) -> None:
+        page_num = res["page"]
+        print(
+            f"[{idx}/{total_tasks}] Page {page_num} (scale={res['scale']}) -> {len(res['blocks'])} blocks (avg={res['avg_score']:.3f})",
+            flush=True,
+        )
+        candidates = by_page.setdefault(page_num, [])
+        candidates.append(res)
+        if len(candidates) == expected_per_page:
+            final_page = (
+                select_best_page_pass(candidates[0], candidates[1])
+                if len(candidates) == 2
+                else candidates[0]
+            )
+            completed_pages[page_num] = final_page
+            if on_page_done is not None:
+                on_page_done(final_page, [completed_pages[k] for k in sorted(completed_pages)])
 
     if max_workers == 1:
-        _init_worker(use_cuda)
-        results = [worker_fn(t) for t in tasks]
+        _init_worker(use_cuda, threads_per_worker)
+        for idx, t in enumerate(tasks, 1):
+            handle_result(idx, worker_fn(t))
     else:
         with ProcessPoolExecutor(
             max_workers=max_workers,
             initializer=_init_worker,
-            initargs=(use_cuda,),
+            initargs=(use_cuda, threads_per_worker),
         ) as executor:
-            results = list(executor.map(worker_fn, tasks))
+            futures = [executor.submit(worker_fn, t) for t in tasks]
+            for idx, fut in enumerate(as_completed(futures), 1):
+                handle_result(idx, fut.result())
 
-    by_page: dict[int, list[dict[str, Any]]] = {}
-    for page_res in results:
-        by_page.setdefault(page_res["page"], []).append(page_res)
-
-    final_pages: list[dict[str, Any]] = []
-    for page_num in range(1, page_count + 1):
-        candidates = by_page[page_num]
-        if len(candidates) == 2:
-            final_pages.append(select_best_page_pass(candidates[0], candidates[1]))
-        else:
-            final_pages.append(candidates[0])
-    return final_pages
+    return [completed_pages[p] for p in range(1, page_count + 1)]
 
 
 def format_markdown(pages: list[dict[str, Any]], raw: bool) -> str:
@@ -385,11 +441,35 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def resolve_input_path(raw_input: str) -> Path:
+    """Resolve a local path or file:/// URI to a Path."""
+    if raw_input.startswith("file://"):
+        parsed = urlparse(raw_input)
+        path_str = unquote(parsed.path)
+        if len(path_str) >= 3 and path_str[0] == "/" and path_str[2] == ":":
+            path_str = path_str[1:]
+        return Path(path_str)
+    return Path(raw_input)
+
+
 def main() -> None:
     args = parse_args()
-    input_path = Path(args.input)
+    input_path = resolve_input_path(args.input)
     if not input_path.is_file():
         raise SystemExit(f"File not found: {input_path.resolve()}")
+    if input_path.stat().st_size == 0:
+        raise SystemExit(f"File is empty (0 bytes): {input_path.resolve()}")
+
+    base_path = Path(args.output) if args.output else input_path
+
+    def flush_page(page_data: dict[str, Any], pages_so_far: list[dict[str, Any]]) -> None:
+        text_path, json_path, html_path = write_outputs(
+            pages_so_far, input_path, base_path, raw=args.raw
+        )
+        print(
+            f"  -> Saved Page {page_data['page']} ({len(pages_so_far)} page(s) in {text_path.name}, {json_path.name}, {html_path.name})",
+            flush=True,
+        )
 
     pages = run_ocr_pages(
         input_path=input_path,
@@ -398,28 +478,11 @@ def main() -> None:
         dual=not args.no_dual,
         workers=args.workers,
         use_cuda=args.cuda,
+        on_page_done=flush_page,
     )
-    base_path = Path(args.output) if args.output else input_path
 
-    text_ext = ".txt" if args.raw else ".md"
-    text_path = base_path.with_suffix(text_ext)
-    json_path = base_path.with_suffix(".json")
-    html_path = base_path.with_suffix(".html")
-
-    text_output = format_markdown(pages, raw=args.raw)
-    json_payload = {
-        "source": input_path.name,
-        "page_count": len(pages),
-        "pages": pages,
-    }
-    html_output = build_html_document(pages, title=input_path.name)
-
-    text_path.write_text(text_output, encoding="utf-8")
-    json_path.write_text(json.dumps(json_payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    html_path.write_text(html_output, encoding="utf-8")
-
-    print(text_output)
-    print(f"\nSaved to:\n- {text_path}\n- {json_path}\n- {html_path}")
+    text_path, json_path, html_path = write_outputs(pages, input_path, base_path, raw=args.raw)
+    print(f"\nCompleted {len(pages)} page(s). Final files:\n- {text_path}\n- {json_path}\n- {html_path}")
 
 
 if __name__ == "__main__":
