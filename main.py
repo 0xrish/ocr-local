@@ -305,6 +305,34 @@ def write_outputs(
     return text_path, json_path, html_path
 
 
+def parse_page_selection(spec: str | None, total_pages: int) -> list[int]:
+    """Parse a 1-based page selection like '1-5' or '1,3,5' into 0-based indices."""
+    if not spec:
+        return list(range(total_pages))
+    indices: list[int] = []
+    seen: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            start_s, end_s = part.split("-", 1)
+            start = max(1, int(start_s))
+            end = min(total_pages, int(end_s))
+            for p in range(start, end + 1):
+                if p - 1 not in seen:
+                    seen.add(p - 1)
+                    indices.append(p - 1)
+        else:
+            p = int(part)
+            if 1 <= p <= total_pages and p - 1 not in seen:
+                seen.add(p - 1)
+                indices.append(p - 1)
+    if not indices:
+        raise SystemExit(f"No valid pages selected from '{spec}' (PDF has {total_pages} pages).")
+    return indices
+
+
 def run_ocr_pages(
     input_path: Path,
     scale: float,
@@ -312,24 +340,28 @@ def run_ocr_pages(
     dual: bool,
     workers: int | None,
     use_cuda: bool,
+    pages_spec: str | None = None,
     on_page_done: Any = None,
 ) -> list[dict[str, Any]]:
     """Run single- or dual-pass OCR concurrently across multiple worker processes."""
     is_pdf = input_path.suffix.lower() == ".pdf"
     if is_pdf:
         pdf = pdfium.PdfDocument(str(input_path))
-        page_count = len(pdf)
+        total_pages = len(pdf)
         pdf.close()
+        selected_indices = parse_page_selection(pages_spec, total_pages)
         scales = [scale, dual_scale] if dual and dual_scale != scale else [scale]
         tasks = [
             (str(input_path), page_idx, s)
-            for page_idx in range(page_count)
+            for page_idx in selected_indices
             for s in scales
         ]
+        page_numbers = [idx + 1 for idx in selected_indices]
         expected_per_page = len(scales)
         worker_fn = _ocr_pdf_task
     else:
-        page_count = 1
+        selected_indices = [0]
+        page_numbers = [1]
         factors = [1.0, 1.5] if dual else [1.0]
         tasks = [(str(input_path), f) for f in factors]
         expected_per_page = len(factors)
@@ -345,7 +377,7 @@ def run_ocr_pages(
 
     threads_per_worker = max(1, cpu_cores // max_workers)
     total_tasks = len(tasks)
-    print(f"Processing {page_count} page(s) ({total_tasks} task(s)) with {max_workers} worker(s)...", flush=True)
+    print(f"Processing {len(page_numbers)} page(s) ({total_tasks} task(s)) with {max_workers} worker(s)...", flush=True)
 
     by_page: dict[int, list[dict[str, Any]]] = {}
     completed_pages: dict[int, dict[str, Any]] = {}
@@ -382,7 +414,7 @@ def run_ocr_pages(
             for idx, fut in enumerate(as_completed(futures), 1):
                 handle_result(idx, fut.result())
 
-    return [completed_pages[p] for p in range(1, page_count + 1)]
+    return [completed_pages[p] for p in page_numbers]
 
 
 def run_hunyuan_pages(
@@ -391,6 +423,7 @@ def run_hunyuan_pages(
     scale: float,
     prompt: str,
     max_new_tokens: int,
+    pages_spec: str | None = None,
     on_page_done: Any = None,
 ) -> list[dict[str, Any]]:
     """Run local HunyuanOCR-1.5 VLM page-by-page with incremental flushing."""
@@ -409,21 +442,22 @@ def run_hunyuan_pages(
         trust_remote_code=True,
     ).eval()
 
-    pil_pages: list[Image.Image] = []
+    pil_pages: list[tuple[int, Image.Image]] = []
     if input_path.suffix.lower() == ".pdf":
         pdf = pdfium.PdfDocument(str(input_path))
         try:
-            for idx in range(len(pdf)):
-                pil_pages.append(pdf[idx].render(scale=scale).to_pil().convert("RGB"))
+            selected_indices = parse_page_selection(pages_spec, len(pdf))
+            for idx in selected_indices:
+                pil_pages.append((idx + 1, pdf[idx].render(scale=scale).to_pil().convert("RGB")))
         finally:
             pdf.close()
     else:
         with Image.open(input_path) as img:
-            pil_pages.append(img.convert("RGB"))
+            pil_pages.append((1, img.convert("RGB")))
 
     pages: list[dict[str, Any]] = []
     total = len(pil_pages)
-    for idx, pil_image in enumerate(pil_pages, 1):
+    for pos, (page_num, pil_image) in enumerate(pil_pages, 1):
         messages = [
             {
                 "role": "user",
@@ -446,7 +480,7 @@ def run_hunyuan_pages(
         text = processor.batch_decode(gen, skip_special_tokens=True)[0].strip()
 
         page_data = {
-            "page": idx,
+            "page": page_num,
             "scale": scale,
             "engine": "hunyuan",
             "width": pil_image.width,
@@ -457,7 +491,7 @@ def run_hunyuan_pages(
             "blocks": [],
         }
         pages.append(page_data)
-        print(f"[{idx}/{total}] Page {idx} (HunyuanOCR) -> {len(text)} chars", flush=True)
+        print(f"[{pos}/{total}] Page {page_num} (HunyuanOCR) -> {len(text)} chars", flush=True)
         if on_page_done is not None:
             on_page_done(page_data, list(pages))
 
@@ -551,6 +585,11 @@ def parse_args() -> argparse.Namespace:
         help="Prompt for HunyuanOCR VLM.",
     )
     parser.add_argument(
+        "--pages",
+        default=None,
+        help="1-based page range/list for PDFs, e.g. '1-5' or '1,3,5' (default: all).",
+    )
+    parser.add_argument(
         "--max-new-tokens",
         type=int,
         default=2048,
@@ -596,6 +635,7 @@ def main() -> None:
             scale=args.scale,
             prompt=args.prompt,
             max_new_tokens=args.max_new_tokens,
+            pages_spec=args.pages,
             on_page_done=flush_page,
         )
     else:
@@ -606,6 +646,7 @@ def main() -> None:
             dual=not args.no_dual,
             workers=args.workers,
             use_cuda=args.cuda,
+            pages_spec=args.pages,
             on_page_done=flush_page,
         )
 

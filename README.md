@@ -103,6 +103,7 @@ Output plain, unaligned text (`.txt`) instead of layout-aligned Markdown:
 | `--engine` | `rapidocr` | OCR engine: `rapidocr` (fast, multi-process) or `hunyuan` (local VLM) |
 | `--model-dir` | `D:/ocr/HunyuanOCR` | Local path or HF repo ID for `--engine hunyuan` |
 | `--prompt` | *(Markdown prompt)* | Custom prompt for `--engine hunyuan` |
+| `--pages` | `all` | 1-based PDF page range/list (e.g., `1-5` or `1,3,5`) |
 | `--max-new-tokens` | `2048` | Max tokens to generate per page with `--engine hunyuan` |
 | `--cuda` | `False` | Enable CUDA execution provider (forces 1 worker) |
 
