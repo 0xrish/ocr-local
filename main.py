@@ -423,6 +423,7 @@ def run_hunyuan_pages(
     scale: float,
     prompt: str,
     max_new_tokens: int,
+    quantize: bool = True,
     pages_spec: str | None = None,
     on_page_done: Any = None,
 ) -> list[dict[str, Any]]:
@@ -430,10 +431,16 @@ def run_hunyuan_pages(
     import torch
     from transformers import AutoProcessor, HunYuanVLForConditionalGeneration
 
+    use_gpu = torch.cuda.is_available()
+    if not use_gpu:
+        threads = os.cpu_count() or 8
+        torch.set_num_threads(threads)
+        torch.set_flush_denormal(True)
+
     print(f"Loading HunyuanOCR from {model_dir}...", flush=True)
     processor = AutoProcessor.from_pretrained(model_dir, trust_remote_code=True)
-    dtype = torch.float16 if torch.cuda.is_available() else torch.float32
-    device_map = "auto" if torch.cuda.is_available() else None
+    dtype = torch.float16 if use_gpu else torch.float32
+    device_map = "auto" if use_gpu else None
     model = HunYuanVLForConditionalGeneration.from_pretrained(
         model_dir,
         dtype=dtype,
@@ -441,6 +448,12 @@ def run_hunyuan_pages(
         low_cpu_mem_usage=True,
         trust_remote_code=True,
     ).eval()
+
+    if not use_gpu and quantize:
+        print("Applying CPU INT8 dynamic quantization for faster inference...", flush=True)
+        model = torch.ao.quantization.quantize_dynamic(
+            model, {torch.nn.Linear}, dtype=torch.qint8
+        )
 
     pil_pages: list[tuple[int, Image.Image]] = []
     if input_path.suffix.lower() == ".pdf":
@@ -477,7 +490,9 @@ def run_hunyuan_pages(
         with torch.inference_mode():
             out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
         gen = out[:, inputs["input_ids"].shape[1] :]
-        text = processor.batch_decode(gen, skip_special_tokens=True)[0].strip()
+        text = processor.batch_decode(
+            gen, skip_special_tokens=True, clean_up_tokenization_spaces=False
+        )[0].strip()
 
         page_data = {
             "page": page_num,
@@ -595,6 +610,11 @@ def parse_args() -> argparse.Namespace:
         default=2048,
         help="Max tokens to generate per page with HunyuanOCR (default: 2048).",
     )
+    parser.add_argument(
+        "--no-quantize",
+        action="store_true",
+        help="Disable CPU INT8 dynamic quantization for HunyuanOCR.",
+    )
     return parser.parse_args()
 
 
@@ -635,6 +655,7 @@ def main() -> None:
             scale=args.scale,
             prompt=args.prompt,
             max_new_tokens=args.max_new_tokens,
+            quantize=not args.no_quantize,
             pages_spec=args.pages,
             on_page_done=flush_page,
         )
