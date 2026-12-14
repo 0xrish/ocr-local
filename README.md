@@ -77,6 +77,12 @@ Increase PDF render resolution for small or blurry text:
 .\venv\Scripts\python.exe main.py document.pdf --scale 3.0
 ```
 
+Run with local `HunyuanOCR-1.5` VLM (requires `torch`, `transformers`, `accelerate`, and weights in `D:\ocr\HunyuanOCR`):
+
+```powershell
+.\venv\Scripts\python.exe main.py document.pdf --engine hunyuan
+```
+
 Output plain, unaligned text (`.txt`) instead of layout-aligned Markdown:
 
 ```powershell
@@ -94,6 +100,10 @@ Output plain, unaligned text (`.txt`) instead of layout-aligned Markdown:
 | `--no-dual` | `False` | Disable dual-pass verification (single pass per page) |
 | `-w`, `--workers` | `auto` (up to 4) | Number of concurrent worker processes |
 | `--raw` | `False` | Output plain unaligned `.txt` instead of layout-aligned `.md` |
+| `--engine` | `rapidocr` | OCR engine: `rapidocr` (fast, multi-process) or `hunyuan` (local VLM) |
+| `--model-dir` | `D:/ocr/HunyuanOCR` | Local path or HF repo ID for `--engine hunyuan` |
+| `--prompt` | *(Markdown prompt)* | Custom prompt for `--engine hunyuan` |
+| `--max-new-tokens` | `2048` | Max tokens to generate per page with `--engine hunyuan` |
 | `--cuda` | `False` | Enable CUDA execution provider (forces 1 worker) |
 
 ## How It Works

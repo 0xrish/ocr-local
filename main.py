@@ -120,16 +120,21 @@ def build_html_document(pages: list[dict[str, Any]], title: str) -> str:
         width = page["width"]
         height = page["height"]
         spans: list[str] = []
-        for block in page["blocks"]:
-            x0, y0, x1, y1 = block["bbox"]
-            box_w = max(x1 - x0, 1.0)
-            box_h = max(y1 - y0, 1.0)
-            font_size = max(8.0, round(box_h * 0.78, 1))
-            text_escaped = html.escape(block["text"])
+        if page["blocks"]:
+            for block in page["blocks"]:
+                x0, y0, x1, y1 = block["bbox"]
+                box_w = max(x1 - x0, 1.0)
+                box_h = max(y1 - y0, 1.0)
+                font_size = max(8.0, round(box_h * 0.78, 1))
+                text_escaped = html.escape(block["text"])
+                spans.append(
+                    f'    <div class="ocr-box" style="left:{x0:.1f}px;top:{y0:.1f}px;'
+                    f'width:{box_w:.1f}px;height:{box_h:.1f}px;font-size:{font_size:.1f}px;">'
+                    f"{text_escaped}</div>"
+                )
+        else:
             spans.append(
-                f'    <div class="ocr-box" style="left:{x0:.1f}px;top:{y0:.1f}px;'
-                f'width:{box_w:.1f}px;height:{box_h:.1f}px;font-size:{font_size:.1f}px;">'
-                f"{text_escaped}</div>"
+                f'    <pre class="hunyuan-text">{html.escape(page["layout_text"])}</pre>'
             )
         page_label = (
             f'  <div class="page-label">Page {page["page"]}</div>\n'
@@ -137,7 +142,7 @@ def build_html_document(pages: list[dict[str, Any]], title: str) -> str:
             else ""
         )
         page_blocks.append(
-            f'{page_label}  <div class="ocr-page" style="width:{width}px;height:{height}px;">\n'
+            f'{page_label}  <div class="ocr-page" style="width:{width}px;min-height:{height}px;">\n'
             + "\n".join(spans)
             + "\n  </div>"
         )
@@ -178,6 +183,15 @@ def build_html_document(pages: list[dict[str, Any]], title: str) -> str:
       line-height: 1.05;
       color: #111111;
       user-select: text;
+    }}
+    .hunyuan-text {{
+      margin: 0;
+      padding: 32px;
+      white-space: pre-wrap;
+      font-family: "Segoe UI", Arial, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      color: #111111;
     }}
   </style>
 </head>
@@ -371,6 +385,85 @@ def run_ocr_pages(
     return [completed_pages[p] for p in range(1, page_count + 1)]
 
 
+def run_hunyuan_pages(
+    input_path: Path,
+    model_dir: str,
+    scale: float,
+    prompt: str,
+    max_new_tokens: int,
+    on_page_done: Any = None,
+) -> list[dict[str, Any]]:
+    """Run local HunyuanOCR-1.5 VLM page-by-page with incremental flushing."""
+    import torch
+    from transformers import AutoProcessor, HunYuanVLForConditionalGeneration
+
+    print(f"Loading HunyuanOCR from {model_dir}...", flush=True)
+    processor = AutoProcessor.from_pretrained(model_dir, trust_remote_code=True)
+    dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+    device_map = "auto" if torch.cuda.is_available() else None
+    model = HunYuanVLForConditionalGeneration.from_pretrained(
+        model_dir,
+        dtype=dtype,
+        device_map=device_map,
+        low_cpu_mem_usage=True,
+        trust_remote_code=True,
+    ).eval()
+
+    pil_pages: list[Image.Image] = []
+    if input_path.suffix.lower() == ".pdf":
+        pdf = pdfium.PdfDocument(str(input_path))
+        try:
+            for idx in range(len(pdf)):
+                pil_pages.append(pdf[idx].render(scale=scale).to_pil().convert("RGB"))
+        finally:
+            pdf.close()
+    else:
+        with Image.open(input_path) as img:
+            pil_pages.append(img.convert("RGB"))
+
+    pages: list[dict[str, Any]] = []
+    total = len(pil_pages)
+    for idx, pil_image in enumerate(pil_pages, 1):
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": pil_image},
+                    {"type": "text", "text": prompt},
+                ],
+            }
+        ]
+        inputs = processor.apply_chat_template(
+            messages,
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+        ).to(model.device)
+        with torch.inference_mode():
+            out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+        gen = out[:, inputs["input_ids"].shape[1] :]
+        text = processor.batch_decode(gen, skip_special_tokens=True)[0].strip()
+
+        page_data = {
+            "page": idx,
+            "scale": scale,
+            "engine": "hunyuan",
+            "width": pil_image.width,
+            "height": pil_image.height,
+            "avg_score": None,
+            "layout_text": text,
+            "raw_text": text,
+            "blocks": [],
+        }
+        pages.append(page_data)
+        print(f"[{idx}/{total}] Page {idx} (HunyuanOCR) -> {len(text)} chars", flush=True)
+        if on_page_done is not None:
+            on_page_done(page_data, list(pages))
+
+    return pages
+
+
 def format_markdown(pages: list[dict[str, Any]], raw: bool) -> str:
     """Format extracted pages into layout-aligned Markdown or raw text."""
     sections: list[str] = []
@@ -383,6 +476,9 @@ def format_markdown(pages: list[dict[str, Any]], raw: bool) -> str:
                 sections.append(f"{header}\n{body}" if body else header)
             elif body:
                 sections.append(body)
+        elif page.get("engine") == "hunyuan":
+            heading = f"## Page {page['page']}\n\n" if multi_page else ""
+            sections.append(f"{heading}{body}")
         else:
             heading = f"## Page {page['page']}\n\n" if multi_page else ""
             sections.append(f"{heading}```text\n{body}\n```")
@@ -438,6 +534,28 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Enable CUDA execution provider (forces 1 worker to avoid GPU OOM).",
     )
+    parser.add_argument(
+        "--engine",
+        choices=("rapidocr", "hunyuan"),
+        default="rapidocr",
+        help="OCR engine to use (default: rapidocr).",
+    )
+    parser.add_argument(
+        "--model-dir",
+        default="D:/ocr/HunyuanOCR",
+        help="Local path or HF repo ID for HunyuanOCR (default: D:/ocr/HunyuanOCR).",
+    )
+    parser.add_argument(
+        "--prompt",
+        default="Extract all text from the document image in clean Markdown format, preserving reading order and tables.",
+        help="Prompt for HunyuanOCR VLM.",
+    )
+    parser.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=2048,
+        help="Max tokens to generate per page with HunyuanOCR (default: 2048).",
+    )
     return parser.parse_args()
 
 
@@ -471,15 +589,25 @@ def main() -> None:
             flush=True,
         )
 
-    pages = run_ocr_pages(
-        input_path=input_path,
-        scale=args.scale,
-        dual_scale=args.dual_scale,
-        dual=not args.no_dual,
-        workers=args.workers,
-        use_cuda=args.cuda,
-        on_page_done=flush_page,
-    )
+    if args.engine == "hunyuan":
+        pages = run_hunyuan_pages(
+            input_path=input_path,
+            model_dir=args.model_dir,
+            scale=args.scale,
+            prompt=args.prompt,
+            max_new_tokens=args.max_new_tokens,
+            on_page_done=flush_page,
+        )
+    else:
+        pages = run_ocr_pages(
+            input_path=input_path,
+            scale=args.scale,
+            dual_scale=args.dual_scale,
+            dual=not args.no_dual,
+            workers=args.workers,
+            use_cuda=args.cuda,
+            on_page_done=flush_page,
+        )
 
     text_path, json_path, html_path = write_outputs(pages, input_path, base_path, raw=args.raw)
     print(f"\nCompleted {len(pages)} page(s). Final files:\n- {text_path}\n- {json_path}\n- {html_path}")
