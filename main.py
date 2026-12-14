@@ -5,6 +5,7 @@ import html
 import json
 import os
 import statistics
+import warnings
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -451,9 +452,12 @@ def run_hunyuan_pages(
 
     if not use_gpu and quantize:
         print("Applying CPU INT8 dynamic quantization for faster inference...", flush=True)
-        model = torch.ao.quantization.quantize_dynamic(
-            model, {torch.nn.Linear}, dtype=torch.qint8
-        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            warnings.simplefilter("ignore", UserWarning)
+            model = torch.ao.quantization.quantize_dynamic(
+                model, {torch.nn.Linear}, dtype=torch.qint8
+            )
 
     pil_pages: list[tuple[int, Image.Image]] = []
     if input_path.suffix.lower() == ".pdf":
@@ -471,6 +475,7 @@ def run_hunyuan_pages(
     pages: list[dict[str, Any]] = []
     total = len(pil_pages)
     for pos, (page_num, pil_image) in enumerate(pil_pages, 1):
+        print(f"[{pos}/{total}] Generating Page {page_num} ({pil_image.width}x{pil_image.height})...", flush=True)
         messages = [
             {
                 "role": "user",
