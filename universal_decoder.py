@@ -31,10 +31,19 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html", ".htm"}
 
 
+def _is_broken_devanagari_font(font_name: str, ch: str) -> bool:
+    """Detect subsetted ArialUnicodeMS fonts that have broken Devanagari /ToUnicode CMaps."""
+    return "+" in font_name and "arialunicodems" in font_name.lower() and "\u0900" <= ch <= "\u097f"
+
+
 def extract_pdf_page_spans(
     page: pdfium.PdfPage, scale: float
-) -> tuple[list[dict[str, Any]], int, int]:
-    """Extract text spans + bounding boxes from a PDF page's embedded text layer."""
+) -> tuple[list[dict[str, Any]], list[tuple[float, float, float, float]], int, int]:
+    """Extract text spans + bounding boxes from a PDF page's embedded text layer.
+
+    Also returns bounding boxes for vector/broken-font regions (e.g. xxxGIDHxxx mastheads
+    or subsetted ArialUnicodeMS Devanagari) that should be OCR'd.
+    """
     pw, ph = page.get_size()
     width_px = int(round(pw * scale))
     height_px = int(round(ph * scale))
@@ -44,8 +53,10 @@ def extract_pdf_page_spans(
     buf = ctypes.create_string_buffer(256)
     flags = ctypes.c_int()
     spans: list[dict[str, Any]] = []
+    ocr_regions: list[tuple[float, float, float, float]] = []
     cur_chars: list[str] = []
     cur_legacy: bool | None = None
+    cur_broken: bool = False
     cur_box: list[float] | None = None
     prev_x1: float | None = None
     prev_yc: float | None = None
@@ -54,7 +65,30 @@ def extract_pdf_page_spans(
         if not cur_chars or cur_box is None:
             return
         raw_s = "".join(cur_chars).strip()
-        if not raw_s or raw_s in ("xxxGIDHxxx", "xxxGIDExxx"):
+        if not raw_s:
+            return
+        if raw_s in ("xxxGIDHxxx", "xxxGIDExxx"):
+            pad_x = max(80.0 * scale, (cur_box[2] - cur_box[0]) * 2.0)
+            pad_y = max(35.0 * scale, (cur_box[3] - cur_box[1]) * 1.5)
+            ocr_regions.append(
+                (
+                    max(0.0, cur_box[0] - pad_x),
+                    max(0.0, cur_box[1] - pad_y),
+                    min(float(width_px), cur_box[2] + pad_x),
+                    min(float(height_px), cur_box[3] + pad_y),
+                )
+            )
+            return
+        if cur_broken:
+            pad = 4.0 * scale
+            ocr_regions.append(
+                (
+                    max(0.0, cur_box[0] - pad),
+                    max(0.0, cur_box[1] - pad),
+                    min(float(width_px), cur_box[2] + pad),
+                    min(float(height_px), cur_box[3] + pad),
+                )
+            )
             return
         text_s = krutidev_to_unicode(raw_s) if cur_legacy else raw_s
         spans.append(
@@ -75,7 +109,7 @@ def extract_pdf_page_spans(
         ch = tp.get_text_range(ci, 1)
         if ch in ("\r", "\n", "\x00"):
             flush_span()
-            cur_chars, cur_legacy, cur_box = [], None, None
+            cur_chars, cur_legacy, cur_broken, cur_box = [], None, False, None
             prev_x1, prev_yc = None, None
             continue
 
@@ -96,6 +130,7 @@ def extract_pdf_page_spans(
         if pdfium_c.FPDFText_GetFontInfo(tp, ci, buf, 256, ctypes.byref(flags)):
             font_name = buf.value.decode("utf-8", "ignore")
         legacy = is_legacy_hindi_font(font_name)
+        broken = _is_broken_devanagari_font(font_name, ch)
 
         new_line = prev_yc is not None and abs(yc - prev_yc) > 0.75 * font_size_px
         big_gap = prev_x1 is not None and (x0 - prev_x1) > 1.2 * font_size_px
@@ -103,10 +138,12 @@ def extract_pdf_page_spans(
 
         if new_line or big_gap or font_switch:
             flush_span()
-            cur_chars, cur_legacy, cur_box = [], None, None
+            cur_chars, cur_legacy, cur_broken, cur_box = [], None, False, None
 
         if cur_legacy is None:
             cur_legacy = legacy
+        if broken:
+            cur_broken = True
         cur_chars.append(ch)
         if cur_box is None:
             cur_box = [x0, y0, x1, y1]
@@ -119,7 +156,7 @@ def extract_pdf_page_spans(
         prev_yc = yc
 
     flush_span()
-    return spans, width_px, height_px
+    return spans, ocr_regions, width_px, height_px
 
 
 def extract_pdf_image_boxes(
@@ -141,6 +178,24 @@ def extract_pdf_image_boxes(
             if (x1 - x0) >= min_px and (y1 - y0) >= 20.0:
                 boxes.append((x0, y0, x1, y1))
     return boxes
+
+
+def _merge_boxes(boxes: list[tuple[float, float, float, float]], gap_y: float = 12.0) -> list[tuple[float, float, float, float]]:
+    """Merge overlapping or vertically adjacent OCR regions to minimize OCR calls."""
+    if not boxes:
+        return []
+    ordered = sorted(boxes, key=lambda b: (b[1], b[0]))
+    merged: list[list[float]] = [list(ordered[0])]
+    for x0, y0, x1, y1 in ordered[1:]:
+        last = merged[-1]
+        if y0 <= last[3] + gap_y:
+            last[0] = min(last[0], x0)
+            last[1] = min(last[1], y0)
+            last[2] = max(last[2], x1)
+            last[3] = max(last[3], y1)
+        else:
+            merged.append([x0, y0, x1, y1])
+    return [(b[0], b[1], b[2], b[3]) for b in merged]
 
 
 def _box_has_text(img_box: tuple[float, float, float, float], spans: list[dict[str, Any]]) -> bool:
@@ -221,11 +276,11 @@ def decode_universal(
         for page_idx in selected:
             page = pdf[page_idx]
             _, ph = page.get_size()
-            spans, width_px, height_px = ([], 0, 0)
+            spans, ocr_regions, width_px, height_px = ([], [], 0, 0)
             total_chars = 0
             if not force_ocr:
-                spans, width_px, height_px = extract_pdf_page_spans(page, scale)
-                total_chars = sum(len(s["text"].strip()) for s in spans)
+                spans, ocr_regions, width_px, height_px = extract_pdf_page_spans(page, scale)
+                total_chars = sum(len(s["text"].strip()) for s in spans) + len(ocr_regions)
 
             if not force_ocr and total_chars >= min_text_chars:
                 img_boxes = [
@@ -233,12 +288,14 @@ def decode_universal(
                     for box in extract_pdf_image_boxes(page, scale, ph)
                     if not _box_has_text(box, spans)
                 ]
+                all_ocr_regions = _merge_boxes(img_boxes + ocr_regions)
                 engine_tag = "pdf-direct"
-                if img_boxes:
+                if all_ocr_regions:
                     pil_full = page.render(scale=scale).to_pil().convert("RGB")
                     ocr = get_ocr()
                     ocr_added = 0
-                    for ix0, iy0, ix1, iy1 in img_boxes:
+                    existing_count = len(spans)
+                    for ix0, iy0, ix1, iy1 in all_ocr_regions:
                         crop = pil_full.crop((int(ix0), int(iy0), int(ix1), int(iy1)))
                         res = ocr(np.array(crop))
                         if not res.txts or res.boxes is None:
@@ -251,6 +308,12 @@ def decode_universal(
                             ys = [float(p[1]) + iy0 for p in b]
                             bx0, bx1 = min(xs), max(xs)
                             by0, by1 = min(ys), max(ys)
+                            cx, cy = (bx0 + bx1) / 2.0, (by0 + by1) / 2.0
+                            if any(
+                                s["x0"] <= cx <= s["x1"] and s["y0"] <= cy <= s["y1"]
+                                for s in spans[:existing_count]
+                            ):
+                                continue
                             spans.append(
                                 {
                                     "text": txt,
