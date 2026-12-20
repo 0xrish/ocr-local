@@ -129,13 +129,23 @@ def format_spatial_layout(items: list[dict[str, Any]]) -> str:
         prev_y = line_y
 
         buf = ""
+        prev_x1: float | None = None
+        line_h = max(item["height"] for item in line)
         for item in line:
             col = max(0, round((item["x0"] - min_x) / med_cw))
-            if len(buf) < col:
-                buf += " " * (col - len(buf))
-            elif buf:
-                buf += " "
+            if prev_x1 is None:
+                if col > 0:
+                    buf += " " * col
+            else:
+                gap = item["x0"] - prev_x1
+                if gap <= 1.35 * max(item["height"], line_h * 0.6):
+                    buf += " "
+                elif len(buf) < col:
+                    buf += " " * (col - len(buf))
+                else:
+                    buf += " "
             buf += item["text"]
+            prev_x1 = item["x1"]
         rendered_lines.append(buf.rstrip())
 
     return "\n".join(rendered_lines)
