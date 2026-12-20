@@ -142,37 +142,19 @@ def format_spatial_layout(items: list[dict[str, Any]]) -> str:
 
 
 def build_html_document(pages: list[dict[str, Any]], title: str) -> str:
-    """Build a standalone HTML document preserving exact page dimensions and text positions."""
+    """Build a standalone HTML document preserving the 2D monospace text alignment."""
     page_blocks: list[str] = []
     for page in pages:
-        width = page["width"]
-        height = page["height"]
-        spans: list[str] = []
-        if page["blocks"]:
-            for block in page["blocks"]:
-                x0, y0, x1, y1 = block["bbox"]
-                box_w = max(x1 - x0, 1.0)
-                box_h = max(y1 - y0, 1.0)
-                font_size = max(8.0, round(box_h * 0.78, 1))
-                text_escaped = html.escape(block["text"])
-                spans.append(
-                    f'    <div class="ocr-box" style="left:{x0:.1f}px;top:{y0:.1f}px;'
-                    f'width:{box_w:.1f}px;height:{box_h:.1f}px;font-size:{font_size:.1f}px;">'
-                    f"{text_escaped}</div>"
-                )
-        else:
-            spans.append(
-                f'    <pre class="hunyuan-text">{html.escape(page["layout_text"])}</pre>'
-            )
         page_label = (
             f'  <div class="page-label">Page {page["page"]}</div>\n'
             if len(pages) > 1
             else ""
         )
+        content = page["layout_text"] if page["layout_text"] else page["raw_text"]
         page_blocks.append(
-            f'{page_label}  <div class="ocr-page" style="width:{width}px;min-height:{height}px;">\n'
-            + "\n".join(spans)
-            + "\n  </div>"
+            f'{page_label}  <div class="ocr-page">\n'
+            f'    <pre class="aligned-text">{html.escape(content)}</pre>\n'
+            f"  </div>"
         )
 
     title_escaped = html.escape(title)
@@ -199,27 +181,21 @@ def build_html_document(pages: list[dict[str, Any]], title: str) -> str:
       font-weight: 600;
     }}
     .ocr-page {{
-      position: relative;
       background: #ffffff;
       box-shadow: 0 2px 12px rgba(0, 0, 0, 0.12);
-      overflow: hidden;
-      flex-shrink: 0;
+      padding: 24px 28px;
+      max-width: 96vw;
+      overflow-x: auto;
+      border-radius: 4px;
     }}
-    .ocr-box {{
-      position: absolute;
-      white-space: nowrap;
-      line-height: 1.05;
+    .aligned-text {{
+      margin: 0;
+      white-space: pre;
+      font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
+      font-size: 13px;
+      line-height: 1.45;
       color: #111111;
       user-select: text;
-    }}
-    .hunyuan-text {{
-      margin: 0;
-      padding: 32px;
-      white-space: pre-wrap;
-      font-family: "Segoe UI", Arial, sans-serif;
-      font-size: 14px;
-      line-height: 1.5;
-      color: #111111;
     }}
   </style>
 </head>
