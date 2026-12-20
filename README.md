@@ -100,7 +100,9 @@ Output plain, unaligned text (`.txt`) instead of layout-aligned Markdown:
 | `--no-dual` | `False` | Disable dual-pass verification (single pass per page) |
 | `-w`, `--workers` | `auto` (up to 4) | Number of concurrent worker processes |
 | `--raw` | `False` | Output plain unaligned `.txt` instead of layout-aligned `.md` |
-| `--engine` | `rapidocr` | OCR engine: `rapidocr` (fast, multi-process) or `hunyuan` (local VLM) |
+| `--engine` | `rapidocr` | OCR engine: `rapidocr` (images/scanned PDFs), `hunyuan` (VLM), or `pdf` (ultra-fast embedded text + Kruti Dev) |
+| `--det-tiny` | `False` | Use smaller/faster `PP-OCRv6_det_tiny` detection model |
+| `--flush-every` | `10` | Write incremental outputs every N completed pages (`0` = only at end) |
 | `--model-dir` | `D:/ocr/HunyuanOCR` | Local path or HF repo ID for `--engine hunyuan` |
 | `--prompt` | *(Markdown prompt)* | Custom prompt for `--engine hunyuan` |
 | `--pages` | `all` | 1-based PDF page range/list (e.g., `1-5` or `1,3,5`) |

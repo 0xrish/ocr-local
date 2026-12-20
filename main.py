@@ -18,6 +18,8 @@ import pypdfium2 as pdfium
 from PIL import Image
 from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
 
+from krutidev import is_legacy_hindi_font, krutidev_to_unicode
+
 _WORKER_OCR: RapidOCR | None = None
 
 
@@ -588,6 +590,141 @@ def run_hunyuan_pages(
     return pages
 
 
+def run_pdf_text_pages(
+    input_path: Path,
+    scale: float,
+    pages_spec: str | None = None,
+    on_page_done: Any = None,
+) -> list[dict[str, Any]]:
+    """Extract embedded PDF text + bounding boxes directly via pypdfium2 (converting legacy Hindi fonts)."""
+    import ctypes
+    import pypdfium2.raw as pdfium_c
+
+    if input_path.suffix.lower() != ".pdf":
+        raise SystemExit("--engine pdf only supports .pdf files.")
+
+    pdf = pdfium.PdfDocument(str(input_path))
+    pages: list[dict[str, Any]] = []
+    buf = ctypes.create_string_buffer(256)
+    flags = ctypes.c_int()
+
+    try:
+        selected_indices = parse_page_selection(pages_spec, len(pdf))
+        total = len(selected_indices)
+        print(f"Extracting {total} page(s) directly via pypdfium2 text layer...", flush=True)
+
+        for pos, page_idx in enumerate(selected_indices, 1):
+            page = pdf[page_idx]
+            pw, ph = page.get_size()
+            width_px = int(round(pw * scale))
+            height_px = int(round(ph * scale))
+            tp = page.get_textpage()
+            n_chars = tp.count_chars()
+
+            spans: list[dict[str, Any]] = []
+            cur_chars: list[str] = []
+            cur_legacy: bool | None = None
+            cur_box: list[float] | None = None
+            prev_x1: float | None = None
+            prev_yc: float | None = None
+
+            def flush_span() -> None:
+                if not cur_chars or cur_box is None:
+                    return
+                raw_s = "".join(cur_chars).strip()
+                if not raw_s or raw_s in ("xxxGIDHxxx", "xxxGIDExxx"):
+                    return
+                text_s = krutidev_to_unicode(raw_s) if cur_legacy else raw_s
+                spans.append(
+                    {
+                        "text": text_s,
+                        "score": 1.0,
+                        "bbox": [round(v, 2) for v in cur_box],
+                        "x0": cur_box[0],
+                        "y0": cur_box[1],
+                        "x1": cur_box[2],
+                        "y1": cur_box[3],
+                        "yc": (cur_box[1] + cur_box[3]) / 2.0,
+                        "height": max(cur_box[3] - cur_box[1], 1.0),
+                    }
+                )
+
+            for ci in range(n_chars):
+                ch = tp.get_text_range(ci, 1)
+                if ch in ("\r", "\n", "\x00"):
+                    flush_span()
+                    cur_chars, cur_legacy, cur_box = [], None, None
+                    prev_x1, prev_yc = None, None
+                    continue
+
+                left, bottom, right, top = tp.get_charbox(ci)
+                x0 = left * scale
+                x1 = right * scale
+                y0 = (ph - top) * scale
+                y1 = (ph - bottom) * scale
+                if x1 <= x0 and ch == " ":
+                    if cur_chars:
+                        cur_chars.append(" ")
+                    continue
+
+                yc = (y0 + y1) / 2.0
+                ch_h = max(y1 - y0, 6.0)
+                font_size_px = max(pdfium_c.FPDFText_GetFontSize(tp, ci) * scale, ch_h, 8.0 * scale)
+                font_name = ""
+                if pdfium_c.FPDFText_GetFontInfo(tp, ci, buf, 256, ctypes.byref(flags)):
+                    font_name = buf.value.decode("utf-8", "ignore")
+                legacy = is_legacy_hindi_font(font_name)
+
+                new_line = prev_yc is not None and abs(yc - prev_yc) > 0.75 * font_size_px
+                big_gap = prev_x1 is not None and (x0 - prev_x1) > 1.2 * font_size_px
+                font_switch = cur_legacy is not None and legacy != cur_legacy and ch != " "
+
+                if new_line or big_gap or font_switch:
+                    flush_span()
+                    cur_chars, cur_legacy, cur_box = [], None, None
+
+                if cur_legacy is None:
+                    cur_legacy = legacy
+                cur_chars.append(ch)
+                if cur_box is None:
+                    cur_box = [x0, y0, x1, y1]
+                else:
+                    cur_box[0] = min(cur_box[0], x0)
+                    cur_box[1] = min(cur_box[1], y0)
+                    cur_box[2] = max(cur_box[2], x1)
+                    cur_box[3] = max(cur_box[3], y1)
+                prev_x1 = x1
+                prev_yc = yc
+
+            flush_span()
+            layout_text = format_spatial_layout(spans)
+            raw_text = "\n".join(s["text"] for s in spans)
+            blocks = [
+                {"text": s["text"], "score": s["score"], "bbox": s["bbox"]}
+                for s in spans
+            ]
+            page_data = {
+                "page": page_idx + 1,
+                "scale": scale,
+                "engine": "pdf",
+                "width": width_px,
+                "height": height_px,
+                "avg_score": 1.0 if blocks else 0.0,
+                "layout_text": layout_text,
+                "raw_text": raw_text,
+                "blocks": blocks,
+            }
+            pages.append(page_data)
+            if pos % 25 == 0 or pos == total:
+                print(f"[{pos}/{total}] Page {page_idx + 1} (pdf-text) -> {len(blocks)} blocks", flush=True)
+            if on_page_done is not None:
+                on_page_done(page_data, list(pages))
+    finally:
+        pdf.close()
+
+    return pages
+
+
 def format_markdown(pages: list[dict[str, Any]], raw: bool) -> str:
     """Format extracted pages into layout-aligned Markdown or raw text."""
     sections: list[str] = []
@@ -686,9 +823,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--engine",
-        choices=("rapidocr", "hunyuan"),
+        choices=("rapidocr", "hunyuan", "pdf"),
         default="rapidocr",
-        help="OCR engine to use (default: rapidocr).",
+        help="OCR engine to use: rapidocr (default), hunyuan (VLM), or pdf (ultra-fast embedded text + Kruti Dev).",
     )
     parser.add_argument(
         "--model-dir",
@@ -752,7 +889,14 @@ def main() -> None:
         )
 
     t0 = time.perf_counter()
-    if args.engine == "hunyuan":
+    if args.engine == "pdf":
+        pages = run_pdf_text_pages(
+            input_path=input_path,
+            scale=args.scale,
+            pages_spec=args.pages,
+            on_page_done=flush_page,
+        )
+    elif args.engine == "hunyuan":
         pages = run_hunyuan_pages(
             input_path=input_path,
             model_dir=args.model_dir,
