@@ -15,24 +15,32 @@ import numpy as np
 import onnxruntime as ort
 import pypdfium2 as pdfium
 from PIL import Image
-from rapidocr import RapidOCR
+from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
 
 _WORKER_OCR: RapidOCR | None = None
 
 
-def _init_worker(use_cuda: bool, threads_per_worker: int) -> None:
+def _build_rapidocr_params(use_cuda: bool, threads_per_worker: int, lang: str) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "EngineConfig.onnxruntime.use_cuda": use_cuda,
+        "EngineConfig.onnxruntime.intra_op_num_threads": threads_per_worker,
+        "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+    }
+    lang_norm = lang.lower().strip()
+    if lang_norm in ("hi", "hindi", "devanagari"):
+        params["Rec.ocr_version"] = OCRVersion.PPOCRV5
+        params["Rec.lang_type"] = LangRec.DEVANAGARI
+        params["Rec.model_type"] = ModelType.MOBILE
+    return params
+
+
+def _init_worker(use_cuda: bool, threads_per_worker: int, lang: str) -> None:
     """Initialize one RapidOCR engine per worker process."""
     global _WORKER_OCR
     os.environ["OMP_NUM_THREADS"] = str(threads_per_worker)
     if use_cuda:
         ort.preload_dlls()
-    _WORKER_OCR = RapidOCR(
-        params={
-            "EngineConfig.onnxruntime.use_cuda": use_cuda,
-            "EngineConfig.onnxruntime.intra_op_num_threads": threads_per_worker,
-            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
-        }
-    )
+    _WORKER_OCR = RapidOCR(params=_build_rapidocr_params(use_cuda, threads_per_worker, lang))
 
 
 def extract_items(
@@ -341,6 +349,7 @@ def run_ocr_pages(
     dual: bool,
     workers: int | None,
     use_cuda: bool,
+    lang: str = "default",
     pages_spec: str | None = None,
     on_page_done: Any = None,
 ) -> list[dict[str, Any]]:
@@ -402,14 +411,14 @@ def run_ocr_pages(
                 on_page_done(final_page, [completed_pages[k] for k in sorted(completed_pages)])
 
     if max_workers == 1:
-        _init_worker(use_cuda, threads_per_worker)
+        _init_worker(use_cuda, threads_per_worker, lang)
         for idx, t in enumerate(tasks, 1):
             handle_result(idx, worker_fn(t))
     else:
         with ProcessPoolExecutor(
             max_workers=max_workers,
             initializer=_init_worker,
-            initargs=(use_cuda, threads_per_worker),
+            initargs=(use_cuda, threads_per_worker, lang),
         ) as executor:
             futures = [executor.submit(worker_fn, t) for t in tasks]
             for idx, fut in enumerate(as_completed(futures), 1):
@@ -584,6 +593,11 @@ def parse_args() -> argparse.Namespace:
         help="Write plain unaligned .txt instead of layout-aligned .md (still writes .json and .html).",
     )
     parser.add_argument(
+        "--lang",
+        default="default",
+        help="Recognition language for RapidOCR (use 'hi' or 'devanagari' for Hindi+English).",
+    )
+    parser.add_argument(
         "--cuda",
         action="store_true",
         help="Enable CUDA execution provider (forces 1 worker to avoid GPU OOM).",
@@ -672,6 +686,7 @@ def main() -> None:
             dual=not args.no_dual,
             workers=args.workers,
             use_cuda=args.cuda,
+            lang=args.lang,
             pages_spec=args.pages,
             on_page_done=flush_page,
         )

@@ -105,6 +105,7 @@ Output plain, unaligned text (`.txt`) instead of layout-aligned Markdown:
 | `--prompt` | *(Markdown prompt)* | Custom prompt for `--engine hunyuan` |
 | `--pages` | `all` | 1-based PDF page range/list (e.g., `1-5` or `1,3,5`) |
 | `--max-new-tokens` | `2048` | Max tokens to generate per page with `--engine hunyuan` |
+| `--lang` | `default` | RapidOCR language (`hi` / `devanagari` for Hindi + English) |
 | `--cuda` | `False` | Enable CUDA execution provider (forces 1 worker) |
 
 ## How It Works
