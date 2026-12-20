@@ -122,6 +122,38 @@ def extract_pdf_page_spans(
     return spans, width_px, height_px
 
 
+def extract_pdf_image_boxes(
+    page: pdfium.PdfPage, scale: float, ph: float, min_px: float = 40.0
+) -> list[tuple[float, float, float, float]]:
+    """Return top-down pixel bounding boxes for embedded image objects on a PDF page."""
+    boxes: list[tuple[float, float, float, float]] = []
+    n_objs = pdfium_c.FPDFPage_CountObjects(page)
+    l, b, r, t = ctypes.c_float(), ctypes.c_float(), ctypes.c_float(), ctypes.c_float()
+    for i in range(n_objs):
+        obj = pdfium_c.FPDFPage_GetObject(page, i)
+        if pdfium_c.FPDFPageObj_GetType(obj) != pdfium_c.FPDF_PAGEOBJ_IMAGE:
+            continue
+        if pdfium_c.FPDFPageObj_GetBounds(obj, ctypes.byref(l), ctypes.byref(b), ctypes.byref(r), ctypes.byref(t)):
+            x0 = max(0.0, l.value * scale)
+            x1 = max(x0, r.value * scale)
+            y0 = max(0.0, (ph - t.value) * scale)
+            y1 = max(y0, (ph - b.value) * scale)
+            if (x1 - x0) >= min_px and (y1 - y0) >= 20.0:
+                boxes.append((x0, y0, x1, y1))
+    return boxes
+
+
+def _box_has_text(img_box: tuple[float, float, float, float], spans: list[dict[str, Any]]) -> bool:
+    """Check if embedded text spans already cover this image region."""
+    ix0, iy0, ix1, iy1 = img_box
+    for s in spans:
+        cx = (s["x0"] + s["x1"]) / 2.0
+        cy = (s["y0"] + s["y1"]) / 2.0
+        if ix0 <= cx <= ix1 and iy0 <= cy <= iy1:
+            return True
+    return False
+
+
 def decode_universal(
     input_path: Path,
     scale: float = 1.5,
@@ -182,11 +214,13 @@ def decode_universal(
     pdf = pdfium.PdfDocument(str(input_path))
     pages: list[dict[str, Any]] = []
     direct_count = 0
+    hybrid_count = 0
     ocr_count = 0
     try:
         selected = parse_page_selection(pages_spec, len(pdf))
         for page_idx in selected:
             page = pdf[page_idx]
+            _, ph = page.get_size()
             spans, width_px, height_px = ([], 0, 0)
             total_chars = 0
             if not force_ocr:
@@ -194,21 +228,67 @@ def decode_universal(
                 total_chars = sum(len(s["text"].strip()) for s in spans)
 
             if not force_ocr and total_chars >= min_text_chars:
-                direct_count += 1
+                img_boxes = [
+                    box
+                    for box in extract_pdf_image_boxes(page, scale, ph)
+                    if not _box_has_text(box, spans)
+                ]
+                engine_tag = "pdf-direct"
+                if img_boxes:
+                    pil_full = page.render(scale=scale).to_pil().convert("RGB")
+                    ocr = get_ocr()
+                    ocr_added = 0
+                    for ix0, iy0, ix1, iy1 in img_boxes:
+                        crop = pil_full.crop((int(ix0), int(iy0), int(ix1), int(iy1)))
+                        res = ocr(np.array(crop))
+                        if not res.txts or res.boxes is None:
+                            continue
+                        score_list = list(res.scores) if res.scores is not None else [None] * len(res.txts)
+                        for b, txt, sc in zip(res.boxes, res.txts, score_list):
+                            if not txt:
+                                continue
+                            xs = [float(p[0]) + ix0 for p in b]
+                            ys = [float(p[1]) + iy0 for p in b]
+                            bx0, bx1 = min(xs), max(xs)
+                            by0, by1 = min(ys), max(ys)
+                            spans.append(
+                                {
+                                    "text": txt,
+                                    "score": round(float(sc), 4) if sc is not None else None,
+                                    "bbox": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
+                                    "x0": bx0,
+                                    "y0": by0,
+                                    "x1": bx1,
+                                    "y1": by1,
+                                    "yc": (by0 + by1) / 2.0,
+                                    "height": max(by1 - by0, 1.0),
+                                }
+                            )
+                            ocr_added += 1
+                    if ocr_added:
+                        hybrid_count += 1
+                        engine_tag = "pdf-direct+ocr"
+                    else:
+                        direct_count += 1
+                else:
+                    direct_count += 1
+
                 layout_text = format_spatial_layout(spans)
                 raw_text = "\n".join(s["text"] for s in spans)
                 blocks = [
                     {"text": s["text"], "score": s["score"], "bbox": s["bbox"]}
                     for s in spans
                 ]
+                scores = [b["score"] for b in blocks if b["score"] is not None]
+                avg_score = round(sum(scores) / len(scores), 4) if scores else 1.0
                 pages.append(
                     {
                         "page": page_idx + 1,
                         "scale": scale,
-                        "engine": "pdf-direct",
+                        "engine": engine_tag,
                         "width": width_px,
                         "height": height_px,
-                        "avg_score": 1.0,
+                        "avg_score": avg_score,
                         "layout_text": layout_text,
                         "raw_text": raw_text,
                         "blocks": blocks,
@@ -224,7 +304,7 @@ def decode_universal(
         pdf.close()
 
     print(
-        f"Mode breakdown: {direct_count} page(s) direct PDF decode, {ocr_count} page(s) OCR fallback",
+        f"Mode breakdown: {direct_count} direct PDF, {hybrid_count} mixed PDF+image OCR, {ocr_count} full-page OCR",
         flush=True,
     )
     return pages
