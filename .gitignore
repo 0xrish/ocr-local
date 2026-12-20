@@ -8,7 +8,9 @@ __pycache__/
 
 # Temporary & model download folders
 .tmp/
+.hf_cache/
 HunyuanOCR/
+Unlimited-OCR/
 
 # Generated OCR outputs & PDFs
 *.txt
