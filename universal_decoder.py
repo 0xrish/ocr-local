@@ -215,6 +215,8 @@ def decode_universal(
     min_text_chars: int = 15,
     pages_spec: str | None = None,
     force_ocr: bool = False,
+    ocr_broken_fonts: bool = True,
+    on_page_done: Any = None,
 ) -> list[dict[str, Any]]:
     """Decode PDF, image, or text file using direct decoding with automatic OCR fallback."""
     ext = input_path.suffix.lower()
@@ -271,13 +273,17 @@ def decode_universal(
     ocr_count = 0
     try:
         selected = parse_page_selection(pages_spec, len(pdf))
-        for page_idx in selected:
+        total_pages = len(selected)
+        print(f"Processing {total_pages} page(s) from {input_path.name}...", flush=True)
+        for pos, page_idx in enumerate(selected, 1):
             page = pdf[page_idx]
             _, ph = page.get_size()
             spans, ocr_regions, width_px, height_px = ([], [], 0, 0)
             total_chars = 0
             if not force_ocr:
                 spans, ocr_regions, width_px, height_px = extract_pdf_page_spans(page, scale)
+                if not ocr_broken_fonts:
+                    ocr_regions = []
                 total_chars = sum(len(s["text"].strip()) for s in spans) + len(ocr_regions)
 
             if not force_ocr and total_chars >= min_text_chars:
@@ -342,25 +348,31 @@ def decode_universal(
                 ]
                 scores = [b["score"] for b in blocks if b["score"] is not None]
                 avg_score = round(sum(scores) / len(scores), 4) if scores else 1.0
-                pages.append(
-                    {
-                        "page": page_idx + 1,
-                        "scale": scale,
-                        "engine": engine_tag,
-                        "width": width_px,
-                        "height": height_px,
-                        "avg_score": avg_score,
-                        "layout_text": layout_text,
-                        "raw_text": raw_text,
-                        "blocks": blocks,
-                    }
-                )
+                page_data = {
+                    "page": page_idx + 1,
+                    "scale": scale,
+                    "engine": engine_tag,
+                    "width": width_px,
+                    "height": height_px,
+                    "avg_score": avg_score,
+                    "layout_text": layout_text,
+                    "raw_text": raw_text,
+                    "blocks": blocks,
+                }
+                pages.append(page_data)
             else:
                 ocr_count += 1
                 pil_image = page.render(scale=scale).to_pil().convert("RGB")
                 page_data = process_image(get_ocr(), np.array(pil_image), page_idx + 1, scale)
                 page_data["engine"] = "rapidocr-fallback"
                 pages.append(page_data)
+
+            print(
+                f"[{pos}/{total_pages}] Page {page_idx + 1} ({page_data['engine']}) -> {len(page_data['blocks'])} blocks",
+                flush=True,
+            )
+            if on_page_done is not None:
+                on_page_done(page_data, list(pages))
     finally:
         pdf.close()
 
@@ -381,6 +393,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pages", default=None, help="1-based PDF page range, e.g. '1-50'.")
     parser.add_argument("--lang", default="hi", help="Fallback OCR language ('hi' or 'default').")
     parser.add_argument("--force-ocr", action="store_true", help="Force RapidOCR on every page.")
+    parser.add_argument(
+        "--no-broken-font-ocr",
+        action="store_true",
+        help="Skip OCR on broken subsetted ArialUnicodeMS spans for maximum speed.",
+    )
+    parser.add_argument(
+        "--flush-every",
+        type=int,
+        default=10,
+        help="Write incremental outputs every N pages (default: 10).",
+    )
     parser.add_argument("--cuda", action="store_true", help="Use CUDA for OCR fallback pages.")
     parser.add_argument("--raw", action="store_true", help="Write .txt instead of .md.")
     return parser.parse_args()
@@ -394,6 +417,17 @@ def main() -> None:
     if input_path.stat().st_size == 0:
         raise SystemExit(f"File is empty (0 bytes): {input_path.resolve()}")
 
+    base_path = Path(args.output) if args.output else input_path.with_name(f"{input_path.stem}.universal")
+
+    def flush_page(page_data: dict[str, Any], pages_so_far: list[dict[str, Any]]) -> None:
+        if args.flush_every <= 0 or len(pages_so_far) % args.flush_every != 0:
+            return
+        text_path, json_path, html_path = write_outputs(pages_so_far, input_path, base_path, raw=args.raw)
+        print(
+            f"  -> Saved {len(pages_so_far)} page(s) in {text_path.name}, {json_path.name}, {html_path.name}",
+            flush=True,
+        )
+
     t0 = time.perf_counter()
     pages = decode_universal(
         input_path=input_path,
@@ -402,9 +436,10 @@ def main() -> None:
         use_cuda=args.cuda,
         pages_spec=args.pages,
         force_ocr=args.force_ocr,
+        ocr_broken_fonts=not args.no_broken_font_ocr,
+        on_page_done=flush_page,
     )
     elapsed = time.perf_counter() - t0
-    base_path = Path(args.output) if args.output else input_path.with_name(f"{input_path.stem}.universal")
     text_path, json_path, html_path = write_outputs(pages, input_path, base_path, raw=args.raw)
 
     all_scores = [b["score"] for pg in pages for b in pg["blocks"] if b["score"] is not None]
