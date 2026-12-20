@@ -38,11 +38,18 @@ def _is_broken_devanagari_font(font_name: str, ch: str) -> bool:
 
 def extract_pdf_page_spans(
     page: pdfium.PdfPage, scale: float
-) -> tuple[list[dict[str, Any]], list[tuple[float, float, float, float]], int, int]:
+) -> tuple[
+    list[dict[str, Any]],
+    list[tuple[float, float, float, float]],
+    list[tuple[float, float, float, float]],
+    int,
+    int,
+]:
     """Extract text spans + bounding boxes from a PDF page's embedded text layer.
 
-    Also returns bounding boxes for vector/broken-font regions (e.g. xxxGIDHxxx mastheads
-    or subsetted ArialUnicodeMS Devanagari) that should be OCR'd.
+    Also returns bounding boxes for:
+    - masthead_regions: xxxGIDHxxx/xxxGIDExxx vector masthead markers
+    - broken_font_regions: subsetted ArialUnicodeMS Devanagari with broken /ToUnicode CMaps
     """
     pw, ph = page.get_size()
     width_px = int(round(pw * scale))
@@ -53,7 +60,8 @@ def extract_pdf_page_spans(
     buf = ctypes.create_string_buffer(256)
     flags = ctypes.c_int()
     spans: list[dict[str, Any]] = []
-    ocr_regions: list[tuple[float, float, float, float]] = []
+    masthead_regions: list[tuple[float, float, float, float]] = []
+    broken_font_regions: list[tuple[float, float, float, float]] = []
     cur_chars: list[str] = []
     cur_legacy: bool | None = None
     cur_broken: bool = False
@@ -68,7 +76,7 @@ def extract_pdf_page_spans(
         if not raw_s:
             return
         if raw_s in ("xxxGIDHxxx", "xxxGIDExxx"):
-            ocr_regions.append(
+            masthead_regions.append(
                 (
                     0.0,
                     max(0.0, cur_box[1] - 90.0 * scale),
@@ -79,7 +87,7 @@ def extract_pdf_page_spans(
             return
         if cur_broken:
             pad = 4.0 * scale
-            ocr_regions.append(
+            broken_font_regions.append(
                 (
                     max(0.0, cur_box[0] - pad),
                     max(0.0, cur_box[1] - pad),
@@ -87,7 +95,7 @@ def extract_pdf_page_spans(
                     min(float(height_px), cur_box[3] + pad),
                 )
             )
-            return
+            # Keep decoded text as fallback when --ocr-broken-fonts is not enabled
         text_s = krutidev_to_unicode(raw_s) if cur_legacy else raw_s
         spans.append(
             {
@@ -100,6 +108,7 @@ def extract_pdf_page_spans(
                 "y1": cur_box[3],
                 "yc": (cur_box[1] + cur_box[3]) / 2.0,
                 "height": max(cur_box[3] - cur_box[1], 1.0),
+                "broken": cur_broken,
             }
         )
 
@@ -154,7 +163,7 @@ def extract_pdf_page_spans(
         prev_yc = yc
 
     flush_span()
-    return spans, ocr_regions, width_px, height_px
+    return spans, masthead_regions, broken_font_regions, width_px, height_px
 
 
 def extract_pdf_image_boxes(
@@ -215,7 +224,7 @@ def decode_universal(
     min_text_chars: int = 15,
     pages_spec: str | None = None,
     force_ocr: bool = False,
-    ocr_broken_fonts: bool = True,
+    ocr_broken_fonts: bool = False,
     on_page_done: Any = None,
 ) -> list[dict[str, Any]]:
     """Decode PDF, image, or text file using direct decoding with automatic OCR fallback."""
@@ -278,12 +287,15 @@ def decode_universal(
         for pos, page_idx in enumerate(selected, 1):
             page = pdf[page_idx]
             _, ph = page.get_size()
-            spans, ocr_regions, width_px, height_px = ([], [], 0, 0)
+            spans, masthead_regions, broken_regions, width_px, height_px = ([], [], [], 0, 0)
             total_chars = 0
             if not force_ocr:
-                spans, ocr_regions, width_px, height_px = extract_pdf_page_spans(page, scale)
-                if not ocr_broken_fonts:
-                    ocr_regions = []
+                spans, masthead_regions, broken_regions, width_px, height_px = extract_pdf_page_spans(page, scale)
+                if ocr_broken_fonts:
+                    spans = [s for s in spans if not s.get("broken")]
+                    ocr_regions = masthead_regions + broken_regions
+                else:
+                    ocr_regions = masthead_regions
                 total_chars = sum(len(s["text"].strip()) for s in spans) + len(ocr_regions)
 
             if not force_ocr and total_chars >= min_text_chars:
@@ -394,9 +406,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lang", default="hi", help="Fallback OCR language ('hi' or 'default').")
     parser.add_argument("--force-ocr", action="store_true", help="Force RapidOCR on every page.")
     parser.add_argument(
-        "--no-broken-font-ocr",
+        "--ocr-broken-fonts",
         action="store_true",
-        help="Skip OCR on broken subsetted ArialUnicodeMS spans for maximum speed.",
+        help="Also OCR subsetted ArialUnicodeMS Devanagari spans that have broken /ToUnicode CMaps.",
     )
     parser.add_argument(
         "--flush-every",
@@ -436,7 +448,7 @@ def main() -> None:
         use_cuda=args.cuda,
         pages_spec=args.pages,
         force_ocr=args.force_ocr,
-        ocr_broken_fonts=not args.no_broken_font_ocr,
+        ocr_broken_fonts=args.ocr_broken_fonts,
         on_page_done=flush_page,
     )
     elapsed = time.perf_counter() - t0
