@@ -68,14 +68,12 @@ def extract_pdf_page_spans(
         if not raw_s:
             return
         if raw_s in ("xxxGIDHxxx", "xxxGIDExxx"):
-            pad_x = max(80.0 * scale, (cur_box[2] - cur_box[0]) * 2.0)
-            pad_y = max(35.0 * scale, (cur_box[3] - cur_box[1]) * 1.5)
             ocr_regions.append(
                 (
-                    max(0.0, cur_box[0] - pad_x),
-                    max(0.0, cur_box[1] - pad_y),
-                    min(float(width_px), cur_box[2] + pad_x),
-                    min(float(height_px), cur_box[3] + pad_y),
+                    0.0,
+                    max(0.0, cur_box[1] - 90.0 * scale),
+                    float(width_px),
+                    min(float(height_px), cur_box[3] + 45.0 * scale),
                 )
             )
             return

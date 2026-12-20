@@ -164,7 +164,7 @@ _KRUTI_PAIRS: list[tuple[str, str]] = [
     ("'", "श्"),
     ('"', "ष्"),
     (";", "य"),
-    (":", "ः"),
+    (":", "रू"),
     (",", "ए"),
     (".", "ण्"),
     ("/", "ध्"),
@@ -271,13 +271,8 @@ def krutidev_to_unicode(text: str) -> str:
     res = res.replace("ेा", "ो")
     res = res.replace("ैा", "ौ")
 
-    # Move reph (र्) before preceding consonant cluster if it appears after a vowel/matra
-    # In Kruti Dev, 'Z' (र्) is typed AFTER the consonant+matra it precedes
-    res = re.sub(
-        rf"((?:[{_CONSONANTS}]़?्)*[{_CONSONANTS}]़?[ािीुूृेैोौोँंः]*)र्",
-        r"र्\1",
-        res,
-    )
+    # Move reph 'Z' (marker \uE002) before preceding consonant cluster
+    res = res.replace("\uE002", "र्")
     # Collapse duplicate halant+matra artifacts
     res = res.replace("्ा", "")
     return res
