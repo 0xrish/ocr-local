@@ -6,7 +6,7 @@ import json
 import os
 import statistics
 import warnings
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -355,6 +355,7 @@ def run_ocr_pages(
     dual: bool,
     workers: int | None,
     use_cuda: bool,
+    hybrid: bool = False,
     lang: str = "default",
     use_cls: bool = True,
     pages_spec: str | None = None,
@@ -385,24 +386,31 @@ def run_ocr_pages(
         worker_fn = _ocr_image_task
 
     cpu_cores = os.cpu_count() or 4
-    if use_cuda:
-        max_workers = 1
-    elif workers is not None:
-        max_workers = max(1, min(workers, len(tasks)))
-    else:
-        max_workers = max(1, min(cpu_cores, len(tasks), 4))
-
-    threads_per_worker = max(1, cpu_cores // max_workers)
     total_tasks = len(tasks)
-    print(f"Processing {len(page_numbers)} page(s) ({total_tasks} task(s)) with {max_workers} worker(s)...", flush=True)
+    if hybrid and total_tasks > 1:
+        cpu_workers = max(1, min(workers if workers is not None else 3, cpu_cores - 1, total_tasks - 1))
+        threads_per_cpu = max(1, (cpu_cores - 1) // cpu_workers)
+        print(
+            f"Processing {len(page_numbers)} page(s) ({total_tasks} task(s)) in HYBRID mode (1 GPU + {cpu_workers} CPU workers)...",
+            flush=True,
+        )
+    elif use_cuda:
+        max_workers = 1
+        threads_per_worker = max(1, cpu_cores)
+        print(f"Processing {len(page_numbers)} page(s) ({total_tasks} task(s)) with 1 GPU worker...", flush=True)
+    else:
+        max_workers = max(1, min(workers if workers is not None else min(cpu_cores, 4), total_tasks))
+        threads_per_worker = max(1, cpu_cores // max_workers)
+        print(f"Processing {len(page_numbers)} page(s) ({total_tasks} task(s)) with {max_workers} CPU worker(s)...", flush=True)
 
     by_page: dict[int, list[dict[str, Any]]] = {}
     completed_pages: dict[int, dict[str, Any]] = {}
 
-    def handle_result(idx: int, res: dict[str, Any]) -> None:
+    def handle_result(idx: int, res: dict[str, Any], tag: str = "") -> None:
         page_num = res["page"]
+        prefix = f"[{tag}] " if tag else ""
         print(
-            f"[{idx}/{total_tasks}] Page {page_num} (scale={res['scale']}) -> {len(res['blocks'])} blocks (avg={res['avg_score']:.3f})",
+            f"[{idx}/{total_tasks}] {prefix}Page {page_num} (scale={res['scale']}) -> {len(res['blocks'])} blocks (avg={res['avg_score']:.3f})",
             flush=True,
         )
         candidates = by_page.setdefault(page_num, [])
@@ -417,7 +425,41 @@ def run_ocr_pages(
             if on_page_done is not None:
                 on_page_done(final_page, [completed_pages[k] for k in sorted(completed_pages)])
 
-    if max_workers == 1:
+    if hybrid and total_tasks > 1:
+        task_iter = iter(tasks)
+        done_count = 0
+        with (
+            ProcessPoolExecutor(
+                max_workers=1,
+                initializer=_init_worker,
+                initargs=(True, 1, lang, use_cls),
+            ) as gpu_exec,
+            ProcessPoolExecutor(
+                max_workers=cpu_workers,
+                initializer=_init_worker,
+                initargs=(False, threads_per_cpu, lang, use_cls),
+            ) as cpu_exec,
+        ):
+            in_flight: dict[Any, tuple[Any, str]] = {}
+            for _ in range(1):
+                t = next(task_iter, None)
+                if t is not None:
+                    in_flight[gpu_exec.submit(worker_fn, t)] = (gpu_exec, "GPU")
+            for _ in range(cpu_workers):
+                t = next(task_iter, None)
+                if t is not None:
+                    in_flight[cpu_exec.submit(worker_fn, t)] = (cpu_exec, "CPU")
+
+            while in_flight:
+                done_set, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                for fut in done_set:
+                    exec_ref, tag = in_flight.pop(fut)
+                    done_count += 1
+                    handle_result(done_count, fut.result(), tag=tag)
+                    next_t = next(task_iter, None)
+                    if next_t is not None:
+                        in_flight[exec_ref.submit(worker_fn, next_t)] = (exec_ref, tag)
+    elif max_workers == 1:
         _init_worker(use_cuda, threads_per_worker, lang, use_cls)
         for idx, t in enumerate(tasks, 1):
             handle_result(idx, worker_fn(t))
@@ -610,6 +652,11 @@ def parse_args() -> argparse.Namespace:
         help="Skip text orientation classifier in RapidOCR for faster processing on upright pages.",
     )
     parser.add_argument(
+        "--hybrid",
+        action="store_true",
+        help="Run 1 GPU CUDA worker + CPU workers concurrently with dynamic load balancing.",
+    )
+    parser.add_argument(
         "--cuda",
         action="store_true",
         help="Enable CUDA execution provider (forces 1 worker to avoid GPU OOM).",
@@ -698,6 +745,7 @@ def main() -> None:
             dual=not args.no_dual,
             workers=args.workers,
             use_cuda=args.cuda,
+            hybrid=args.hybrid,
             lang=args.lang,
             use_cls=not args.no_cls,
             pages_spec=args.pages,
