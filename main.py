@@ -5,6 +5,7 @@ import html
 import json
 import os
 import statistics
+import time
 import warnings
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
 from pathlib import Path
@@ -726,6 +727,7 @@ def main() -> None:
             flush=True,
         )
 
+    t0 = time.perf_counter()
     if args.engine == "hunyuan":
         pages = run_hunyuan_pages(
             input_path=input_path,
@@ -752,8 +754,18 @@ def main() -> None:
             on_page_done=flush_page,
         )
 
+    elapsed = time.perf_counter() - t0
     text_path, json_path, html_path = write_outputs(pages, input_path, base_path, raw=args.raw)
-    print(f"\nCompleted {len(pages)} page(s). Final files:\n- {text_path}\n- {json_path}\n- {html_path}")
+    all_scores = [b["score"] for pg in pages for b in pg["blocks"] if b["score"] is not None]
+    total_chars = sum(len(pg["layout_text"]) for pg in pages)
+    total_words = sum(len(pg["layout_text"].split()) for pg in pages)
+    avg_conf = f"{sum(all_scores) / len(all_scores):.4f}" if all_scores else "n/a"
+    min_conf = f"{min(all_scores):.4f}" if all_scores else "n/a"
+    print(
+        f"\nCompleted {len(pages)} page(s) in {elapsed:.2f}s ({len(pages) / max(elapsed, 1e-6):.2f} pages/s)."
+        f"\nTotal Stats: blocks={len(all_scores)}, words={total_words}, chars={total_chars}, avg_conf={avg_conf}, min_conf={min_conf}"
+        f"\nFinal files:\n- {text_path} ({text_path.stat().st_size} B)\n- {json_path} ({json_path.stat().st_size} B)\n- {html_path} ({html_path.stat().st_size} B)"
+    )
 
 
 if __name__ == "__main__":
