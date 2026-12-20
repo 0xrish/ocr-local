@@ -1,0 +1,281 @@
+"""Universal document-to-Markdown/JSON/HTML decoder.
+
+Automatically chooses the fastest accurate path per page:
+1. Direct Unicode PDF text extraction (~20 pages/s)
+2. Legacy Hindi font decoding (Kruti Dev / Vivek / DevLys -> Unicode) (~20 pages/s)
+3. Automatic RapidOCR fallback for scanned PDF pages or image files
+"""
+
+import argparse
+import ctypes
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
+from PIL import Image
+
+from krutidev import is_legacy_hindi_font, krutidev_to_unicode
+from main import (
+    _build_rapidocr_params,
+    format_spatial_layout,
+    parse_page_selection,
+    process_image,
+    resolve_input_path,
+    write_outputs,
+)
+
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html", ".htm"}
+
+
+def extract_pdf_page_spans(
+    page: pdfium.PdfPage, scale: float
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Extract text spans + bounding boxes from a PDF page's embedded text layer."""
+    pw, ph = page.get_size()
+    width_px = int(round(pw * scale))
+    height_px = int(round(ph * scale))
+    tp = page.get_textpage()
+    n_chars = tp.count_chars()
+
+    buf = ctypes.create_string_buffer(256)
+    flags = ctypes.c_int()
+    spans: list[dict[str, Any]] = []
+    cur_chars: list[str] = []
+    cur_legacy: bool | None = None
+    cur_box: list[float] | None = None
+    prev_x1: float | None = None
+    prev_yc: float | None = None
+
+    def flush_span() -> None:
+        if not cur_chars or cur_box is None:
+            return
+        raw_s = "".join(cur_chars).strip()
+        if not raw_s or raw_s in ("xxxGIDHxxx", "xxxGIDExxx"):
+            return
+        text_s = krutidev_to_unicode(raw_s) if cur_legacy else raw_s
+        spans.append(
+            {
+                "text": text_s,
+                "score": 1.0,
+                "bbox": [round(v, 2) for v in cur_box],
+                "x0": cur_box[0],
+                "y0": cur_box[1],
+                "x1": cur_box[2],
+                "y1": cur_box[3],
+                "yc": (cur_box[1] + cur_box[3]) / 2.0,
+                "height": max(cur_box[3] - cur_box[1], 1.0),
+            }
+        )
+
+    for ci in range(n_chars):
+        ch = tp.get_text_range(ci, 1)
+        if ch in ("\r", "\n", "\x00"):
+            flush_span()
+            cur_chars, cur_legacy, cur_box = [], None, None
+            prev_x1, prev_yc = None, None
+            continue
+
+        left, bottom, right, top = tp.get_charbox(ci)
+        x0 = left * scale
+        x1 = right * scale
+        y0 = (ph - top) * scale
+        y1 = (ph - bottom) * scale
+        if x1 <= x0 and ch == " ":
+            if cur_chars:
+                cur_chars.append(" ")
+            continue
+
+        yc = (y0 + y1) / 2.0
+        ch_h = max(y1 - y0, 6.0)
+        font_size_px = max(pdfium_c.FPDFText_GetFontSize(tp, ci) * scale, ch_h, 8.0 * scale)
+        font_name = ""
+        if pdfium_c.FPDFText_GetFontInfo(tp, ci, buf, 256, ctypes.byref(flags)):
+            font_name = buf.value.decode("utf-8", "ignore")
+        legacy = is_legacy_hindi_font(font_name)
+
+        new_line = prev_yc is not None and abs(yc - prev_yc) > 0.75 * font_size_px
+        big_gap = prev_x1 is not None and (x0 - prev_x1) > 1.2 * font_size_px
+        font_switch = cur_legacy is not None and legacy != cur_legacy and ch != " "
+
+        if new_line or big_gap or font_switch:
+            flush_span()
+            cur_chars, cur_legacy, cur_box = [], None, None
+
+        if cur_legacy is None:
+            cur_legacy = legacy
+        cur_chars.append(ch)
+        if cur_box is None:
+            cur_box = [x0, y0, x1, y1]
+        else:
+            cur_box[0] = min(cur_box[0], x0)
+            cur_box[1] = min(cur_box[1], y0)
+            cur_box[2] = max(cur_box[2], x1)
+            cur_box[3] = max(cur_box[3], y1)
+        prev_x1 = x1
+        prev_yc = yc
+
+    flush_span()
+    return spans, width_px, height_px
+
+
+def decode_universal(
+    input_path: Path,
+    scale: float = 1.5,
+    lang: str = "hi",
+    use_cuda: bool = False,
+    min_text_chars: int = 15,
+    pages_spec: str | None = None,
+    force_ocr: bool = False,
+) -> list[dict[str, Any]]:
+    """Decode PDF, image, or text file using direct decoding with automatic OCR fallback."""
+    ext = input_path.suffix.lower()
+    ocr_engine = None
+
+    def get_ocr():
+        nonlocal ocr_engine
+        if ocr_engine is None:
+            import onnxruntime as ort
+            from rapidocr import RapidOCR
+
+            if use_cuda:
+                ort.preload_dlls()
+            ocr_engine = RapidOCR(
+                params=_build_rapidocr_params(
+                    use_cuda=use_cuda,
+                    threads_per_worker=4,
+                    lang=lang,
+                    use_cls=False,
+                )
+            )
+        return ocr_engine
+
+    if ext in TEXT_EXTENSIONS:
+        content = input_path.read_text(encoding="utf-8", errors="replace")
+        return [
+            {
+                "page": 1,
+                "scale": 1.0,
+                "engine": "text",
+                "width": 900,
+                "height": 1200,
+                "avg_score": 1.0,
+                "layout_text": content,
+                "raw_text": content,
+                "blocks": [],
+            }
+        ]
+
+    if ext in IMAGE_EXTENSIONS:
+        with Image.open(input_path) as img:
+            rgb = img.convert("RGB")
+            page_data = process_image(get_ocr(), np.array(rgb), 1, 1.0)
+            page_data["engine"] = "rapidocr"
+            return [page_data]
+
+    if ext != ".pdf":
+        raise SystemExit(f"Unsupported file format: {ext}")
+
+    pdf = pdfium.PdfDocument(str(input_path))
+    pages: list[dict[str, Any]] = []
+    direct_count = 0
+    ocr_count = 0
+    try:
+        selected = parse_page_selection(pages_spec, len(pdf))
+        for page_idx in selected:
+            page = pdf[page_idx]
+            spans, width_px, height_px = ([], 0, 0)
+            total_chars = 0
+            if not force_ocr:
+                spans, width_px, height_px = extract_pdf_page_spans(page, scale)
+                total_chars = sum(len(s["text"].strip()) for s in spans)
+
+            if not force_ocr and total_chars >= min_text_chars:
+                direct_count += 1
+                layout_text = format_spatial_layout(spans)
+                raw_text = "\n".join(s["text"] for s in spans)
+                blocks = [
+                    {"text": s["text"], "score": s["score"], "bbox": s["bbox"]}
+                    for s in spans
+                ]
+                pages.append(
+                    {
+                        "page": page_idx + 1,
+                        "scale": scale,
+                        "engine": "pdf-direct",
+                        "width": width_px,
+                        "height": height_px,
+                        "avg_score": 1.0,
+                        "layout_text": layout_text,
+                        "raw_text": raw_text,
+                        "blocks": blocks,
+                    }
+                )
+            else:
+                ocr_count += 1
+                pil_image = page.render(scale=scale).to_pil().convert("RGB")
+                page_data = process_image(get_ocr(), np.array(pil_image), page_idx + 1, scale)
+                page_data["engine"] = "rapidocr-fallback"
+                pages.append(page_data)
+    finally:
+        pdf.close()
+
+    print(
+        f"Mode breakdown: {direct_count} page(s) direct PDF decode, {ocr_count} page(s) OCR fallback",
+        flush=True,
+    )
+    return pages
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Universal document decoder (direct PDF/Kruti-Dev decoding + automatic OCR fallback)."
+    )
+    parser.add_argument("input", help="Path to a PDF, image, or text file.")
+    parser.add_argument("-o", "--output", help="Base output path (default: <input>.universal).")
+    parser.add_argument("--scale", type=float, default=1.5, help="Render/coordinate scale (default: 1.5).")
+    parser.add_argument("--pages", default=None, help="1-based PDF page range, e.g. '1-50'.")
+    parser.add_argument("--lang", default="hi", help="Fallback OCR language ('hi' or 'default').")
+    parser.add_argument("--force-ocr", action="store_true", help="Force RapidOCR on every page.")
+    parser.add_argument("--cuda", action="store_true", help="Use CUDA for OCR fallback pages.")
+    parser.add_argument("--raw", action="store_true", help="Write .txt instead of .md.")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    input_path = resolve_input_path(args.input)
+    if not input_path.is_file():
+        raise SystemExit(f"File not found: {input_path.resolve()}")
+    if input_path.stat().st_size == 0:
+        raise SystemExit(f"File is empty (0 bytes): {input_path.resolve()}")
+
+    t0 = time.perf_counter()
+    pages = decode_universal(
+        input_path=input_path,
+        scale=args.scale,
+        lang=args.lang,
+        use_cuda=args.cuda,
+        pages_spec=args.pages,
+        force_ocr=args.force_ocr,
+    )
+    elapsed = time.perf_counter() - t0
+    base_path = Path(args.output) if args.output else input_path.with_name(f"{input_path.stem}.universal")
+    text_path, json_path, html_path = write_outputs(pages, input_path, base_path, raw=args.raw)
+
+    all_scores = [b["score"] for pg in pages for b in pg["blocks"] if b["score"] is not None]
+    total_chars = sum(len(pg["layout_text"]) for pg in pages)
+    total_words = sum(len(pg["layout_text"].split()) for pg in pages)
+    avg_conf = f"{sum(all_scores) / len(all_scores):.4f}" if all_scores else "1.0000"
+    print(
+        f"Completed {len(pages)} page(s) in {elapsed:.2f}s ({len(pages) / max(elapsed, 1e-6):.2f} pages/s)."
+        f"\nTotal Stats: blocks={len(all_scores)}, words={total_words}, chars={total_chars}, avg_conf={avg_conf}"
+        f"\nFinal files:\n- {text_path} ({text_path.stat().st_size} B)\n- {json_path} ({json_path.stat().st_size} B)\n- {html_path} ({html_path.stat().st_size} B)"
+    )
+
+
+if __name__ == "__main__":
+    main()
