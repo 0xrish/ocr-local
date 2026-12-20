@@ -76,18 +76,24 @@ def extract_pdf_page_spans(
         if not raw_s:
             return
         if raw_s in ("xxxGIDHxxx", "xxxGIDExxx"):
-            masthead_text = "भारत का राजपत्र" if raw_s == "xxxGIDHxxx" else "The Gazette of India"
+            is_hindi = raw_s == "xxxGIDHxxx"
+            masthead_text = "भारत का राजपत्र" if is_hindi else "The Gazette of India"
+            y_shift = (60.0 if is_hindi else 36.0) * scale
+            my0 = max(0.0, cur_box[1] - y_shift)
+            my1 = max(my0 + 12.0 * scale, cur_box[3] - y_shift)
+            mx0 = max(0.0, (float(width_px) - len(masthead_text) * 8.0 * scale) / 2.0)
+            mx1 = min(float(width_px), mx0 + len(masthead_text) * 8.0 * scale)
             spans.append(
                 {
                     "text": masthead_text,
                     "score": 1.0,
-                    "bbox": [round(v, 2) for v in cur_box],
-                    "x0": cur_box[0],
-                    "y0": cur_box[1],
-                    "x1": cur_box[2],
-                    "y1": cur_box[3],
-                    "yc": (cur_box[1] + cur_box[3]) / 2.0,
-                    "height": max(cur_box[3] - cur_box[1], 1.0),
+                    "bbox": [round(mx0, 2), round(my0, 2), round(mx1, 2), round(my1, 2)],
+                    "x0": mx0,
+                    "y0": my0,
+                    "x1": mx1,
+                    "y1": my1,
+                    "yc": (my0 + my1) / 2.0,
+                    "height": max(my1 - my0, 1.0),
                     "broken": False,
                 }
             )
