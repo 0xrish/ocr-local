@@ -76,13 +76,20 @@ def extract_pdf_page_spans(
         if not raw_s:
             return
         if raw_s in ("xxxGIDHxxx", "xxxGIDExxx"):
-            masthead_regions.append(
-                (
-                    0.0,
-                    max(0.0, cur_box[1] - 90.0 * scale),
-                    float(width_px),
-                    min(float(height_px), cur_box[3] + 45.0 * scale),
-                )
+            masthead_text = "भारत का राजपत्र" if raw_s == "xxxGIDHxxx" else "The Gazette of India"
+            spans.append(
+                {
+                    "text": masthead_text,
+                    "score": 1.0,
+                    "bbox": [round(v, 2) for v in cur_box],
+                    "x0": cur_box[0],
+                    "y0": cur_box[1],
+                    "x1": cur_box[2],
+                    "y1": cur_box[3],
+                    "yc": (cur_box[1] + cur_box[3]) / 2.0,
+                    "height": max(cur_box[3] - cur_box[1], 1.0),
+                    "broken": False,
+                }
             )
             return
         if cur_broken:
