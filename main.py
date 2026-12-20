@@ -22,15 +22,21 @@ _WORKER_OCR: RapidOCR | None = None
 
 
 def _build_rapidocr_params(
-    use_cuda: bool, threads_per_worker: int, lang: str, use_cls: bool = True
+    use_cuda: bool,
+    threads_per_worker: int,
+    lang: str,
+    use_cls: bool = True,
+    det_tiny: bool = False,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {
         "Global.use_cls": use_cls,
         "EngineConfig.onnxruntime.use_cuda": use_cuda,
         "EngineConfig.onnxruntime.intra_op_num_threads": threads_per_worker,
         "EngineConfig.onnxruntime.inter_op_num_threads": 1,
-        "Rec.rec_batch_num": 1 if use_cuda else 16,
+        "Rec.rec_batch_num": 4 if use_cuda else 16,
     }
+    if det_tiny:
+        params["Det.model_type"] = ModelType.TINY
     lang_norm = lang.lower().strip()
     if lang_norm in ("hi", "hindi", "devanagari"):
         params["Rec.ocr_version"] = OCRVersion.PPOCRV5
@@ -39,14 +45,18 @@ def _build_rapidocr_params(
     return params
 
 
-def _init_worker(use_cuda: bool, threads_per_worker: int, lang: str, use_cls: bool) -> None:
+def _init_worker(
+    use_cuda: bool, threads_per_worker: int, lang: str, use_cls: bool, det_tiny: bool
+) -> None:
     """Initialize one RapidOCR engine per worker process."""
     global _WORKER_OCR
     os.environ["OMP_NUM_THREADS"] = str(threads_per_worker)
     if use_cuda:
         ort.preload_dlls()
     _WORKER_OCR = RapidOCR(
-        params=_build_rapidocr_params(use_cuda, threads_per_worker, lang, use_cls=use_cls)
+        params=_build_rapidocr_params(
+            use_cuda, threads_per_worker, lang, use_cls=use_cls, det_tiny=det_tiny
+        )
     )
 
 
@@ -359,6 +369,7 @@ def run_ocr_pages(
     hybrid: bool = False,
     lang: str = "default",
     use_cls: bool = True,
+    det_tiny: bool = False,
     pages_spec: str | None = None,
     on_page_done: Any = None,
 ) -> list[dict[str, Any]]:
@@ -433,12 +444,12 @@ def run_ocr_pages(
             ProcessPoolExecutor(
                 max_workers=1,
                 initializer=_init_worker,
-                initargs=(True, 1, lang, use_cls),
+                initargs=(True, 1, lang, use_cls, det_tiny),
             ) as gpu_exec,
             ProcessPoolExecutor(
                 max_workers=cpu_workers,
                 initializer=_init_worker,
-                initargs=(False, threads_per_cpu, lang, use_cls),
+                initargs=(False, threads_per_cpu, lang, use_cls, det_tiny),
             ) as cpu_exec,
         ):
             in_flight: dict[Any, tuple[Any, str]] = {}
@@ -461,14 +472,14 @@ def run_ocr_pages(
                     if next_t is not None:
                         in_flight[exec_ref.submit(worker_fn, next_t)] = (exec_ref, tag)
     elif max_workers == 1:
-        _init_worker(use_cuda, threads_per_worker, lang, use_cls)
+        _init_worker(use_cuda, threads_per_worker, lang, use_cls, det_tiny)
         for idx, t in enumerate(tasks, 1):
             handle_result(idx, worker_fn(t))
     else:
         with ProcessPoolExecutor(
             max_workers=max_workers,
             initializer=_init_worker,
-            initargs=(use_cuda, threads_per_worker, lang, use_cls),
+            initargs=(use_cuda, threads_per_worker, lang, use_cls, det_tiny),
         ) as executor:
             futures = [executor.submit(worker_fn, t) for t in tasks]
             for idx, fut in enumerate(as_completed(futures), 1):
@@ -653,6 +664,17 @@ def parse_args() -> argparse.Namespace:
         help="Skip text orientation classifier in RapidOCR for faster processing on upright pages.",
     )
     parser.add_argument(
+        "--det-tiny",
+        action="store_true",
+        help="Use smaller/faster PP-OCRv6_det_tiny detection model in RapidOCR.",
+    )
+    parser.add_argument(
+        "--flush-every",
+        type=int,
+        default=10,
+        help="Write incremental outputs every N completed pages (0 = only at end; default: 10).",
+    )
+    parser.add_argument(
         "--hybrid",
         action="store_true",
         help="Run 1 GPU CUDA worker + CPU workers concurrently with dynamic load balancing.",
@@ -719,11 +741,13 @@ def main() -> None:
     base_path = Path(args.output) if args.output else input_path
 
     def flush_page(page_data: dict[str, Any], pages_so_far: list[dict[str, Any]]) -> None:
+        if args.flush_every <= 0 or len(pages_so_far) % args.flush_every != 0:
+            return
         text_path, json_path, html_path = write_outputs(
             pages_so_far, input_path, base_path, raw=args.raw
         )
         print(
-            f"  -> Saved Page {page_data['page']} ({len(pages_so_far)} page(s) in {text_path.name}, {json_path.name}, {html_path.name})",
+            f"  -> Saved {len(pages_so_far)} page(s) in {text_path.name}, {json_path.name}, {html_path.name}",
             flush=True,
         )
 
@@ -750,6 +774,7 @@ def main() -> None:
             hybrid=args.hybrid,
             lang=args.lang,
             use_cls=not args.no_cls,
+            det_tiny=args.det_tiny,
             pages_spec=args.pages,
             on_page_done=flush_page,
         )
