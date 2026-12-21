@@ -1,38 +1,29 @@
 # ocr-local
 
-Offline CLI tool that extracts text from PDFs and images using [RapidOCR](https://github.com/RapidAI/RapidOCR) and [pypdfium2](https://github.com/pypdfium2-team/pypdfium2), generating:
+Fast, offline document extraction CLI for PDFs, images, and legacy Hindi-encoded PDFs. Outputs **2D layout-aligned Markdown (`.md`)**, **structured JSON (`.json`)**, and **aligned HTML (`.html`)** (plus optional plain `.txt`).
 
-- **Layout-aligned Markdown (`.md`)** (or plain `.txt` with `--raw`)
-- **Structured JSON (`.json`)** with page dimensions, text, confidence scores, and bounding boxes
-- **Visual HTML (`.html`)** reproducing the exact pixel positions of the original PDF/image
-
-## Why This Exists
-
-Standard OCR tools dump each detected text box on a new line, breaking multi-column headers, key-value pairs, and tables. `ocr-local` uses the bounding-box coordinates from `RapidOCR` to group text into visual rows and preserve horizontal spacing inside fenced Markdown blocks—so invoices, forms, and legal documents stay readable and aligned.
+---
 
 ## Project Structure
 
 ```text
 ocr-local/
-├── main.py               # Multi-process OCR CLI (RapidOCR, HunyuanOCR, and PDF text)
-├── universal_decoder.py  # Auto-router: direct PDF + Kruti Dev + image/scanned OCR fallback
+├── universal_decoder.py  # Recommended: auto-routes PDFs, images, Kruti Dev fonts, and scans
+├── main.py               # Multi-process OCR CLI (RapidOCR, HunyuanOCR-1.5 VLM, and PDF text)
 ├── pdf_decoder.py        # Minimal standalone PDF text-layer + Kruti Dev decoder
-├── krutidev.py           # Legacy Kruti Dev 010 / Vivek ASCII Hindi -> Unicode converter
+├── krutidev.py           # Legacy Kruti Dev 010 / Vivek / DevLys -> Unicode Devanagari converter
 ├── requirements.txt      # Pinned Python dependencies
 ├── .gitignore            # Excludes venv/, caches, PDFs, model weights, and generated outputs
 └── README.md             # Project documentation
 ```
 
-## Prerequisites
-
-- Python 3.10+ (tested on Python 3.14)
-- Optional: NVIDIA GPU with CUDA 12 libraries if using `--cuda`
+---
 
 ## Setup
 
-Clone the repository, create a virtual environment, and install dependencies:
+### 1. Clone & Create Virtual Environment
 
-### Windows (PowerShell)
+#### Windows (PowerShell)
 
 ```powershell
 git clone https://github.com/0xrish/ocr-local.git
@@ -42,7 +33,7 @@ python -m venv venv
 pip install -r requirements.txt
 ```
 
-### Linux / macOS
+#### Linux / macOS
 
 ```bash
 git clone https://github.com/0xrish/ocr-local.git
@@ -52,87 +43,140 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-> **CPU-only machines:** If you do not have an NVIDIA GPU (or want a smaller install), replace `onnxruntime-gpu==1.26.0` in `requirements.txt` with `onnxruntime`.
+> **CPU-only machines:** Replace `onnxruntime-gpu==1.26.0` in `requirements.txt` with `onnxruntime` if you do not have an NVIDIA GPU.
 
-## Usage
+> **Optional (`--engine hunyuan`):** Install `torch`, `torchvision`, `transformers`, `accelerate`, and `huggingface_hub`, and place `tencent/HunyuanOCR` weights in `D:\ocr\HunyuanOCR`.
 
-Run on a PDF (creates `<filename>.md`, `<filename>.json`, and `<filename>.html` next to the input file):
-
-```powershell
-.\venv\Scripts\python.exe main.py path\to\document.pdf
-```
-
-Run on an image (`.png`, `.jpg`, etc.):
-
-```powershell
-.\venv\Scripts\python.exe main.py path\to\page.png
-```
-
-Save output to a custom path:
-
-```powershell
-.\venv\Scripts\python.exe main.py document.pdf -o output\result.md
-```
-
-Increase PDF render resolution for small or blurry text:
-
-```powershell
-.\venv\Scripts\python.exe main.py document.pdf --scale 3.0
-```
-
-Run with local `HunyuanOCR-1.5` VLM (requires `torch`, `transformers`, `accelerate`, and weights in `D:\ocr\HunyuanOCR`):
-
-```powershell
-.\venv\Scripts\python.exe main.py document.pdf --engine hunyuan
-```
-
-Output plain, unaligned text (`.txt`) instead of layout-aligned Markdown:
-
-```powershell
-.\venv\Scripts\python.exe main.py document.pdf --raw
-```
-
-## Universal Auto-Mode (`universal_decoder.py`)
-
-Automatically decodes Unicode and legacy Kruti Dev PDF text layers at ~15–20 pages/sec and runs `RapidOCR` only on embedded images or scanned pages:
-
-```powershell
-.\venv\Scripts\python.exe universal_decoder.py path\to\document.pdf
-```
-
-## CLI Options (`main.py`)
-
-| Flag | Default | Description |
-| :--- | :--- | :--- |
-| `input` | `example.pdf` | Path to the input PDF or image file |
-| `-o`, `--output` | `<input>` | Base output path (writes `.md`/`.txt`, `.json`, and `.html`) |
-| `--scale` | `2.0` | Primary PDF rendering scale factor |
-| `--dual-scale` | `3.0` | Secondary PDF scale for dual-pass accuracy verification |
-| `--no-dual` | `False` | Disable dual-pass verification (single pass per page) |
-| `-w`, `--workers` | `auto` (up to 4) | Number of concurrent worker processes |
-| `--raw` | `False` | Output plain unaligned `.txt` instead of layout-aligned `.md` |
-| `--engine` | `rapidocr` | OCR engine: `rapidocr` (images/scanned PDFs), `hunyuan` (VLM), or `pdf` (ultra-fast embedded text + Kruti Dev) |
-| `--det-tiny` | `False` | Use smaller/faster `PP-OCRv6_det_tiny` detection model |
-| `--flush-every` | `10` | Write incremental outputs every N completed pages (`0` = only at end) |
-| `--model-dir` | `D:/ocr/HunyuanOCR` | Local path or HF repo ID for `--engine hunyuan` |
-| `--prompt` | *(Markdown prompt)* | Custom prompt for `--engine hunyuan` |
-| `--pages` | `all` | 1-based PDF page range/list (e.g., `1-5` or `1,3,5`) |
-| `--max-new-tokens` | `2048` | Max tokens to generate per page with `--engine hunyuan` |
-| `--lang` | `default` | RapidOCR language (`hi` / `devanagari` for Hindi + English) |
-| `--no-cls` | `False` | Skip orientation classifier for faster processing on upright pages |
-| `--hybrid` | `False` | Combine 1 GPU CUDA worker + CPU workers concurrently |
-| `--cuda` | `False` | Enable CUDA execution provider (forces 1 worker) |
+---
 
 ## How It Works
 
-1. **Multi-Process Page Division & Dual-Pass OCR:** Pages are divided across worker processes (`ProcessPoolExecutor`). By default, each page is rendered and OCR'd at two scales (`--scale 2.0` and `--dual-scale 3.0`) concurrently, and the higher-confidence / higher-yield pass is selected per page.
-2. **OCR:** `RapidOCR` runs text detection, direction classification, and recognition using ONNX Runtime (`PP-OCRv6` / `ch_ppocr_mobile_v2.0` models, downloaded automatically on first run).
-3. **Outputs:**
-   - **`.md`**: `format_spatial_layout()` clusters bounding boxes into visual rows by vertical center, estimates character column offsets from median character width, and writes fenced ```` ```text ```` blocks (with `## Page N` headers for multi-page PDFs) so Markdown viewers do not collapse whitespace.
-   - **`.json`**: Writes page metadata (`width`, `height`, `layout_text`, `raw_text`) and every detected block (`text`, `score`, `bbox`).
-   - **`.html`**: Renders a standalone HTML page per input page using exact pixel coordinates (`left`, `top`, `width`, `height`, `font-size`) so the layout matches the original PNG/PDF in any browser.
+### 1. `universal_decoder.py` (Smart Auto-Router)
+Automatically picks the fastest accurate path **per page**:
+1. **Plain text / markup (`.txt`, `.md`, `.csv`, `.json`, `.html`, `.xml`):** Reads directly.
+2. **Digital PDFs (`extract_pdf_page_spans`):** Uses `pypdfium2` + `FPDFText_GetFontInfo` to inspect each character's font and bounding box:
+   - Standard Unicode spans (`TimesNewRoman`, `Arial`, `Mangal`, etc.) are kept as-is.
+   - Legacy ASCII-mapped Hindi spans (`KrutiDev`, `Vivek`, `DevLys`) are converted to Unicode Devanagari via `krutidev_to_unicode()`.
+   - Gazette masthead markers (`xxxGIDHxxx` / `xxxGIDExxx`) are decoded cleanly to `"भारत का राजपत्र"` and `"The Gazette of India"` centered above the `CG-DL` code.
+3. **Mixed PDFs with embedded images (`FPDF_PAGEOBJ_IMAGE`):** Crops any image regions not already covered by embedded text, runs `RapidOCR` on them, offsets coordinates back to full-page space, and merges them into the same 2D layout.
+4. **Scanned PDF pages (`< 15` embedded chars) & image files (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.tif`, `.tiff`, `.webp`):** Automatically falls back to `RapidOCR` (`PP-OCRv5` Devanagari+English with `--lang hi`, or `PP-OCRv6` with `--lang default`).
+5. **Broken `/ToUnicode` CMaps (optional `--ocr-broken-fonts`):** Routes subsetted `ArialUnicodeMS` Devanagari spans with broken `/ToUnicode` tables to `RapidOCR`.
+
+### 2. `main.py` (Multi-Process OCR & Engines)
+Supports three engines (`--engine`):
+- **`rapidocr` (default):** Divides pages across `ProcessPoolExecutor` workers (`-w`), runs optional **dual-pass verification** (`--scale 2.0` vs `--dual-scale 3.0`) picking the higher-confidence pass per page, or runs **hybrid GPU + CPU** (`--hybrid`) with dynamic `FIRST_COMPLETED` task dispatch.
+- **`pdf`:** Direct `pypdfium2` + `krutidev.py` text-layer extraction (~15–20 pages/sec).
+- **`hunyuan`:** Local `HunyuanOCR-1.5` Vision-Language Model with CPU INT8 dynamic quantization (`torch.ao.quantization.quantize_dynamic`) and semantic Markdown table output.
+
+### 3. Output Formats
+Every run writes three synchronized files (flushed incrementally every `--flush-every` pages):
+- **`.md`** — 2D spatially aligned text inside fenced ```` ```text ```` blocks (`## Page N` headers for multi-page PDFs), or plain `.txt` with `--raw`.
+- **`.json`** — Page dimensions, `layout_text`, `raw_text`, `avg_score`, and every block's `text`, `score`, and `bbox` (`[x0, y0, x1, y1]`).
+- **`.html`** — Standalone HTML page cards rendering the exact 2D monospace-aligned text (`white-space: pre`, `Consolas` / monospace) so columns never collapse or overlap.
+
+---
+
+## Commands & Examples
+
+### Universal Auto-Mode (`universal_decoder.py`)
+
+```powershell
+# Auto-decode a PDF (direct text + Kruti Dev + OCR only on images/scans)
+.\venv\Scripts\python.exe universal_decoder.py test2.pdf --flush-every 50
+
+# Specific page range
+.\venv\Scripts\python.exe universal_decoder.py test2.pdf --pages 1-50 --flush-every 50
+
+# Also OCR subsetted ArialUnicodeMS spans with broken Devanagari /ToUnicode CMaps
+.\venv\Scripts\python.exe universal_decoder.py test2.pdf --pages 1-10 --ocr-broken-fonts
+
+# PNG / JPG image (Hindi + English by default)
+.\venv\Scripts\python.exe universal_decoder.py page.png
+
+# PNG / JPG image (English / Latin)
+.\venv\Scripts\python.exe universal_decoder.py page.png --lang default
+
+# Force full-page RapidOCR on every PDF page
+.\venv\Scripts\python.exe universal_decoder.py document.pdf --force-ocr --cuda
+```
+
+### Multi-Process RapidOCR (`main.py`)
+
+```powershell
+# Default dual-pass OCR on a PDF or image
+.\venv\Scripts\python.exe main.py document.pdf
+
+# Fast Hindi + English OCR (single-pass, skip orientation classifier, 4 workers)
+.\venv\Scripts\python.exe main.py test2.pdf --lang hi --no-dual --no-cls -w 4 --pages 1-50
+
+# Hybrid GPU + CPU pool (1 CUDA worker + 3 CPU workers, dynamic load balancing)
+.\venv\Scripts\python.exe main.py test2.pdf --lang hi --no-dual --no-cls --hybrid --scale 1.35 --pages 1-50
+
+# Direct PDF text-layer decoding (no OCR, ~20 pages/sec)
+.\venv\Scripts\python.exe main.py test2.pdf --engine pdf --flush-every 50
+
+# Local HunyuanOCR-1.5 VLM (slower on CPU, rich semantic Markdown tables)
+.\venv\Scripts\python.exe main.py example.pdf --engine hunyuan -o example_hunyuan
+
+# Custom output base path & plain .txt output
+.\venv\Scripts\python.exe main.py document.pdf -o out\result --raw
+```
+
+### Minimal Standalone PDF Decoder (`pdf_decoder.py`)
+
+```powershell
+# Decode all pages (or pass page limit as 2nd argument) -> <input>.decoded.md
+.\venv\Scripts\python.exe pdf_decoder.py test2.pdf
+.\venv\Scripts\python.exe pdf_decoder.py test2.pdf 50
+```
+
+---
+
+## CLI Options Reference
+
+### `universal_decoder.py`
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `input` | *(required)* | Path to a PDF, image, or text file (supports `file:///` URIs) |
+| `-o`, `--output` | `<input>.universal` | Base output path (writes `.md`/`.txt`, `.json`, `.html`) |
+| `--scale` | `1.5` | PDF render / coordinate scale factor |
+| `--pages` | `all` | 1-based page range/list (e.g., `1-50` or `1,3,5`) |
+| `--lang` | `hi` | Fallback OCR language (`hi` for Hindi+English, `default` for English/Latin) |
+| `--force-ocr` | `False` | Force full-page `RapidOCR` on every page |
+| `--ocr-broken-fonts` | `False` | Also OCR subsetted `ArialUnicodeMS` Devanagari spans with broken `/ToUnicode` |
+| `--flush-every` | `10` | Write incremental outputs every `N` pages (`0` = only at end) |
+| `--cuda` | `False` | Enable CUDA for OCR fallback pages |
+| `--raw` | `False` | Write plain `.txt` instead of `.md` |
+
+### `main.py`
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `input` | `example.pdf` | Path to a PDF or image file (supports `file:///` URIs) |
+| `-o`, `--output` | `<input>` | Base output path (writes `.md`/`.txt`, `.json`, `.html`) |
+| `--engine` | `rapidocr` | Engine: `rapidocr`, `hunyuan`, or `pdf` |
+| `--scale` | `2.0` | Primary PDF render scale factor |
+| `--dual-scale` | `3.0` | Secondary PDF scale for dual-pass accuracy check |
+| `--no-dual` | `False` | Disable dual-pass verification (single pass per page) |
+| `-w`, `--workers` | `auto` (up to 4) | Number of concurrent worker processes |
+| `--lang` | `default` | RapidOCR language (`hi` / `devanagari` for Hindi+English) |
+| `--no-cls` | `False` | Skip orientation classifier for faster processing on upright pages |
+| `--det-tiny` | `False` | Use smaller/faster `PP-OCRv6_det_tiny` detection model |
+| `--hybrid` | `False` | Combine 1 GPU CUDA worker + CPU workers concurrently |
+| `--cuda` | `False` | Enable CUDA execution provider (forces 1 worker) |
+| `--flush-every` | `10` | Write incremental outputs every `N` pages (`0` = only at end) |
+| `--pages` | `all` | 1-based page range/list (e.g., `1-5` or `1,3,5`) |
+| `--raw` | `False` | Output plain unaligned `.txt` instead of `.md` |
+| `--model-dir` | `D:/ocr/HunyuanOCR` | Local path or HF repo ID for `--engine hunyuan` |
+| `--prompt` | *(Markdown prompt)* | Custom prompt for `--engine hunyuan` |
+| `--max-new-tokens` | `2048` | Max tokens per page for `--engine hunyuan` |
+| `--no-quantize` | `False` | Disable CPU INT8 dynamic quantization for `--engine hunyuan` |
+
+---
 
 ## Troubleshooting
 
-- **First run is slower / needs internet once:** `RapidOCR` downloads its `.onnx` model files into `venv` on the first run; subsequent runs are fully offline.
-- **CUDA `ptxas fatal : Memory allocation failure` or `bad allocation`:** Older or 4 GB VRAM GPUs (e.g., GTX 1050) can run out of memory during CUDA PTX JIT compilation or batch recognition on dense pages. Omit `--cuda` to run reliably on CPU.
+- **First run downloads `.onnx` models:** `RapidOCR` downloads its ONNX models into `venv` once on first run; all subsequent runs are offline.
+- **Paths with spaces or `(1)` in PowerShell:** Always quote the path (e.g., `.\venv\Scripts\python.exe main.py "D:\ocr\1193278 (1) table .pdf"`).
+- **4 GB VRAM GPUs (e.g., GTX 1050) with `--cuda`:** Dense pages with orientation classification enabled can hit `ptxas fatal : Memory allocation failure` / `bad allocation`. Either omit `--cuda` to run on CPU, or pass `--no-cls --hybrid` (which sets `Rec.rec_batch_num=4` and skips `cls`).
