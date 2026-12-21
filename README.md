@@ -14,10 +14,13 @@ Standard OCR tools dump each detected text box on a new line, breaking multi-col
 
 ```text
 ocr-local/
-├── main.py             # CLI entrypoint, PDF rendering, and 2D layout formatter
-├── requirements.txt    # Pinned Python dependencies
-├── .gitignore          # Excludes venv/, caches, PDFs, and generated .txt/.md outputs
-└── README.md           # Project documentation
+├── main.py               # Multi-process OCR CLI (RapidOCR, HunyuanOCR, and PDF text)
+├── universal_decoder.py  # Auto-router: direct PDF + Kruti Dev + image/scanned OCR fallback
+├── pdf_decoder.py        # Minimal standalone PDF text-layer + Kruti Dev decoder
+├── krutidev.py           # Legacy Kruti Dev 010 / Vivek ASCII Hindi -> Unicode converter
+├── requirements.txt      # Pinned Python dependencies
+├── .gitignore            # Excludes venv/, caches, PDFs, model weights, and generated outputs
+└── README.md             # Project documentation
 ```
 
 ## Prerequisites
@@ -89,7 +92,15 @@ Output plain, unaligned text (`.txt`) instead of layout-aligned Markdown:
 .\venv\Scripts\python.exe main.py document.pdf --raw
 ```
 
-## CLI Options
+## Universal Auto-Mode (`universal_decoder.py`)
+
+Automatically decodes Unicode and legacy Kruti Dev PDF text layers at ~15–20 pages/sec and runs `RapidOCR` only on embedded images or scanned pages:
+
+```powershell
+.\venv\Scripts\python.exe universal_decoder.py path\to\document.pdf
+```
+
+## CLI Options (`main.py`)
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
